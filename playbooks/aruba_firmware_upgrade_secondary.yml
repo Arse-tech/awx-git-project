@@ -14,7 +14,7 @@
   hosts: all
   gather_facts: false
   strategy: linear
-  any_errors_fatal: truex
+  any_errors_fatal: true
   vars_files:
     - ../vars/aruba_firmware_devices.yml
   vars:
