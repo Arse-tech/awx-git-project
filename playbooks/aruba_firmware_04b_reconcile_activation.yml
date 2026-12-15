@@ -1,12 +1,21 @@
 
 ---
-# JT04B V01.2 - Reconciliation locale Secondary, sans SSH ni reboot.
-# Contrat : target_switch est une variable du workflow, choisie au lancement.
-# Ne pas definir de Limit fixe sur le Job Template.
+# ============================================================
+# JT04B V01.3 - Reconciliation locale Secondary
+#
+# Aucune connexion SSH.
+# Aucune modification du switch.
+# Aucun redemarrage.
+#
+# Le perimetre est transmis par le Limit du workflow AWX.
+# Prompt on launch doit etre active pour le Limit.
+# Aucun Limit fixe dans le Job Template.
+#
 # Seul SW-2 est autorise dans cette phase du laboratoire.
+# ============================================================
 
 - name: JT04B - Reconciliation activation Secondary
-  hosts: "{{ target_switch | mandatory }}"
+  hosts: all
   gather_facts: false
   strategy: linear
   any_errors_fatal: true
@@ -23,22 +32,37 @@
     reconciliation_report_path: "{{ report_dir }}/reconciliation_v01.json"
 
   tasks:
-    - name: Verifier le contexte et le perimetre du workflow
+
+    # ========================================================
+    # 1. Validation du contexte AWX et du perimetre
+    # ========================================================
+
+    - name: Verifier le contexte AWX et le Limit
       ansible.builtin.assert:
         that:
           - workflow_id is match('^[0-9]+$')
-          - target_switch == 'CSE-LAB-B01-ARU-SW-2'
+          - ansible_limit is defined
+          - (ansible_limit | default('') | trim) == 'CSE-LAB-B01-ARU-SW-2'
           - ansible_play_hosts_all | length == 1
-          - ansible_play_hosts_all[0] == target_switch
-          - inventory_hostname == target_switch
+          - ansible_play_hosts_all[0] == inventory_hostname
+          - inventory_hostname == 'CSE-LAB-B01-ARU-SW-2'
           - inventory_hostname in (jt04_allowed_hosts | default([]))
           - device_vendor | default('') | lower == 'aruba'
-        fail_msg: "JT04B refuse : workflow, cible ou autorisation incoherente."
+        fail_msg: >-
+          JT04B refuse : workflow, Limit ou autorisation incoherente.
+
+    # ========================================================
+    # 2. Verification du stockage NFS
+    # ========================================================
 
     - name: Verifier le montage NFS
       ansible.builtin.command:
         cmd: mountpoint -q /awx-storage
       changed_when: false
+
+    # ========================================================
+    # 3. Verification du rapport d'activation JT04
+    # ========================================================
 
     - name: Verifier la presence du rapport JT04
       ansible.builtin.stat:
@@ -62,6 +86,10 @@
         activation_report: "{{ activation_raw.content | b64decode | from_json }}"
       no_log: true
 
+    # ========================================================
+    # 4. Validation de la provenance et de la tentative
+    # ========================================================
+
     - name: Verifier la provenance et la tentative
       ansible.builtin.assert:
         that:
@@ -78,17 +106,40 @@
           Rapport JT04 non conforme ou tentative non admissible.
           Aucun reboot automatique.
 
+    # ========================================================
+    # 5. Archivage du rapport de reconciliation
+    # ========================================================
+
     - name: Enregistrer le rapport de reconciliation
       ansible.builtin.copy:
         dest: "{{ reconciliation_report_path }}"
         mode: '0600'
         content: |
-          {{ {'schema_version': 1, 'stage': 'jt04b_reconciliation', 'status': 'observation_authorized', 'workflow_id': workflow_id, 'hostname': inventory_hostname, 'selected_hosts': ansible_play_hosts_all | sort, 'source_activation_status': activation_report.status, 'target_version': activation_report.target_version, 'default_boot_verified': activation_report.default_boot_verified, 'reboot_confirmed': false, 'ssh_observation_authorized': true, 'switch_modified_by_jt04b': false} | to_nice_json }}
+          {{ {
+            'schema_version': 1,
+            'stage': 'jt04b_reconciliation',
+            'status': 'observation_authorized',
+            'workflow_id': workflow_id,
+            'hostname': inventory_hostname,
+            'selected_hosts': ansible_play_hosts_all | sort,
+            'source_activation_status': activation_report.status,
+            'target_version': activation_report.target_version,
+            'default_boot_verified': activation_report.default_boot_verified,
+            'reboot_confirmed': false,
+            'ssh_observation_authorized': true,
+            'switch_modified_by_jt04b': false
+          } | to_nice_json }}
+
+    # ========================================================
+    # 6. Bilan de la reconciliation
+    # ========================================================
 
     - name: Afficher le resultat
       ansible.builtin.debug:
         msg:
           - "JT04B : reconciliation locale validee"
+          - "Workflow ID : {{ workflow_id }}"
+          - "Limit AWX : {{ ansible_limit }}"
           - "Switch : {{ inventory_hostname }}"
           - "Etat JT04 : {{ activation_report.status }}"
           - "Observation SSH : autorisee; reboot non confirme"
