@@ -131,6 +131,16 @@
             that:
               - not (prior_activation.stat.exists | default(false) | bool)
             fail_msg: "Tentative JT09 existante : reconciliation manuelle obligatoire."
+        - name: Verrou NFS persistant jt09 - aucun rejeu entre workflows
+          ansible.builtin.command:
+            argv:
+              - mkdir
+              - "/awx-storage/reports/aruba/{{ inventory_hostname }}/lock-jt09-WC.16.11.0030"
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+          changed_when: true
+
         - name: Archiver le debut de tentative avant changement du boot
           ansible.builtin.copy:
             dest: "{{ activation_path }}"

@@ -415,6 +415,16 @@
               Fichier de tentative deja present. Ne pas relancer le reboot.
               Examiner manuellement le switch et {{ jt04_activation_file }}.
 
+        - name: Verrou NFS persistant jt04 - aucun rejeu entre workflows
+          ansible.builtin.command:
+            argv:
+              - mkdir
+              - "/awx-storage/reports/aruba/{{ inventory_hostname }}/lock-jt04-WC.16.11.0030"
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+          changed_when: true
+
         - name: Enregistrer le debut de tentative
           ansible.builtin.copy:
             dest: "{{ jt04_activation_file }}"

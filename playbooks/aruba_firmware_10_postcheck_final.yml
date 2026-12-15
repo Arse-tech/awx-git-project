@@ -77,6 +77,42 @@
           - activation.default_boot_verified | default('') == 'Primary'
         fail_msg: "Aucune tentative JT09 admissible : postcheck refuse."
 
+    - name: Lire les preuves JT09B et JT09C
+      ansible.builtin.slurp:
+        src: "{{ report_dir }}/{{ item }}"
+      loop:
+        - reconciliation_primary_v09b.json
+        - wait_ssh_primary_v09c.json
+      register: recovery_raw
+      delegate_to: localhost
+      vars:
+        ansible_connection: local
+      no_log: true
+    - name: Decoder les preuves de recuperation
+      ansible.builtin.set_fact:
+        recovery_b: "{{ recovery_raw.results[0].content | b64decode | from_json }}"
+        recovery_c: "{{ recovery_raw.results[1].content | b64decode | from_json }}"
+    - name: Verifier provenance des deux preuves
+      ansible.builtin.assert:
+        that:
+          - item.schema_version | default(0) | int == 1
+          - item.workflow_id | default('') | string == workflow_id
+          - item.hostname | default('') == inventory_hostname
+          - (item.selected_hosts | default([]) | sort) == (ansible_play_hosts_all | sort)
+          - item.source_activation_status | default('') == activation.status
+      loop: "{{ [recovery_b, recovery_c] }}"
+    - name: Exiger reconciliation et accessibilite SSH
+      ansible.builtin.assert:
+        that:
+          - recovery_b.stage == 'jt09b_primary_reconciliation'
+          - recovery_b.status == 'observation_authorized'
+          - recovery_b.target_version == target_version
+          - recovery_b.default_boot_verified == 'Primary'
+          - recovery_b.ssh_observation_authorized | default(false) | bool
+          - recovery_c.stage == 'jt09c_wait_ssh_primary'
+          - recovery_c.status == 'ssh_port_reachable'
+          - recovery_c.ssh_port_reachable | default(false) | bool
+          - recovery_c.requires_jt10_verification | default(false) | bool
     - name: Lire show version
       ansible.netcommon.cli_command:
         command: show version
