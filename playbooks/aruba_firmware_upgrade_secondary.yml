@@ -1,5 +1,5 @@
 ---
-# Aruba 2930F - JT03 V03.7.4 - workflow AWX multi-switch
+# Aruba 2930F - JT03 V03.7.5 - workflow AWX multi-switch
 # Phase 1 : CONTROLES LOCAUX + rapports JT01/JT02 (aucun SSH)
 # Phase 2 : relecture SSH sur TOUS les switches, seulement en mode transfer
 # Phase 3 : transfert Secondary SEQUENTIEL, seulement apres la barriere globale
@@ -10,11 +10,11 @@
 # Un transfert reel demande secondary_execution_mode=transfer ET les deux drapeaux true.
 # La compatibilite depuis WC.16.11.0010 (SW-1) N'EST PAS validee pour le transfert reel.
 
-- name: JT03 V03.7.4 - Phase 1 - Barriere de preflight locale sans SSH
+- name: JT03 V03.7.5 - Phase 1 - Barriere de preflight locale sans SSH
   hosts: all
   gather_facts: false
   strategy: linear
-  any_errors_fatal: true
+  any_errors_fatal: truex
   vars_files:
     - ../vars/aruba_firmware_devices.yml
   vars:
@@ -38,6 +38,7 @@
     - name: Definir le mode de traitement
       ansible.builtin.set_fact:
         secondary_mode: "{{ secondary_execution_mode | default('simulate') | string | lower }}"
+        secondary_live_check_requested: "{{ (secondary_execution_mode | default('simulate') | string | lower) in ['verify_ssh', 'transfer'] }}"
         secondary_transfer_requested: "{{ (secondary_execution_mode | default('simulate') | string | lower) == 'transfer' }}"
         secondary_tftp_check_requested: "{{ (secondary_execution_mode | default('simulate') | string | lower) in ['verify_tftp', 'transfer'] }}"
         secondary_copy_command: >-
@@ -59,7 +60,8 @@
           - inventory_hostname != 'localhost'
           - device_vendor | default('') | lower == 'aruba'
           - inventory_hostname in aruba_firmware_devices
-          - secondary_mode in ['simulate', 'verify_tftp', 'transfer']
+          - not (secondary_transfer_requested | bool) or (ansible_play_hosts_all == ['CSE-LAB-B01-ARU-SW-2'])
+          - secondary_mode in ['simulate', 'verify_tftp', 'verify_ssh', 'transfer']
           - (secondary_transfer_authorized | default(false) | bool) == (secondary_flash_risk_accepted | default(false) | bool)
           - secondary_transfer_requested | bool or not (secondary_transfer_authorized | default(false) | bool)
           - not (secondary_transfer_requested | bool) or (secondary_transfer_authorized | default(false) | bool)
@@ -308,7 +310,7 @@
           - "Rapport : {{ report_path }}"
           - "SSH : aucun en modes simulate/verify_tftp ; ecriture/reboot : aucun hors mode transfer"
 
-- name: JT03 V03.7.4 - Phase 2 - Validation SSH de tout le lot avant transfert
+- name: JT03 V03.7.5 - Phase 2 - Validation SSH de tout le lot avant transfert
   hosts: all
   gather_facts: false
   strategy: linear
@@ -319,7 +321,7 @@
     ansible_command_timeout: 120
   tasks:
     - name: Relire l'etat reel en SSH sur chaque switch (mode transfer seulement)
-      when: secondary_transfer_requested | default(false) | bool
+      when: secondary_live_check_requested | default(false) | bool
       block:
         - name: Verifier globalement les preflights locaux
           ansible.builtin.assert:
@@ -412,7 +414,7 @@
                  | select('equalto', true) | list | length) == (ansible_play_hosts_all | length)
             fail_msg: "Un switch a echoue aux controles SSH : aucun transfert."
 
-- name: JT03 V03.7.4 - Phase 3 - Ecriture Secondary un switch a la fois
+- name: JT03 V03.7.5 - Phase 3 - Ecriture Secondary un switch a la fois
   hosts: all
   gather_facts: false
   strategy: linear
@@ -425,7 +427,7 @@
   tasks:
     - name: Archiver Secondary deja a jour apres controle SSH
       when:
-        - secondary_transfer_requested | default(false) | bool
+        - secondary_live_check_requested | default(false) | bool
         - secondary_live_ready | default(false) | bool
         - secondary_live[0] == v037_firmware_target_version
       block:
@@ -468,6 +470,13 @@
           delegate_to: localhost
           vars:
             ansible_connection: local
+
+    - name: Refuser une Secondary non cible en verification SSH
+      ansible.builtin.assert:
+        that:
+          - secondary_live[0] == v037_firmware_target_version
+        fail_msg: "Secondary non cible : verification seule, aucune copie autorisee."
+      when: secondary_mode == 'verify_ssh'
 
     - name: Transferer uniquement lorsque toutes les barrieres sont franchies
       when:
