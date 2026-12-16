@@ -118,6 +118,12 @@
         command: show version
       register: live_version
       changed_when: false
+      retries: 20
+      delay: 15
+      until:
+        - live_version is succeeded
+        - (live_version.stdout | default('') | regex_findall('(?im)^Boot Image:\s*(Primary|Secondary)\s*$')) == ['Primary']
+        - (live_version.stdout | default('') | regex_findall('(?m)^\s*(WC\.\d+\.\d+\.\d+)\s*$')) == [target_version]
 
     - name: Lire show flash
       ansible.netcommon.cli_command:
@@ -132,6 +138,9 @@
         running_live: "{{ live_version.stdout | regex_findall('(?m)^\\s*(WC\\.\\d+\\.\\d+\\.\\d+)\\s*$') }}"
         active_live: "{{ live_version.stdout | regex_findall('(?im)^Boot Image:\\s*(Primary|Secondary)\\s*$') }}"
         default_live: "{{ live_flash.stdout | regex_findall('(?im)^Default Boot Image\\s*:\\s*(Primary|Secondary)\\s*$') }}"
+
+        primary_size_live: "{{ live_flash.stdout | regex_findall('(?im)^Primary Image\\s*:\\s*(\\d+)') }}"
+        secondary_size_live: "{{ live_flash.stdout | regex_findall('(?im)^Secondary Image\\s*:\\s*(\\d+)') }}"
 
     - name: Exiger une seule valeur par champ
       ansible.builtin.assert:
@@ -150,6 +159,8 @@
           - running_live[0] == target_version
           - active_live[0] == 'Primary'
           - default_live[0] == 'Primary'
+          - primary_size_live == [aruba_firmware_target.size_bytes | string]
+          - secondary_size_live == [aruba_firmware_target.size_bytes | string]
         fail_msg: "JT10 STOP : transition Primary non observee."
 
     - name: Enregistrer le postcheck final

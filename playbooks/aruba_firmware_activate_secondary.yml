@@ -1,16 +1,14 @@
 
 ---
 # ============================================================
-# Aruba 2930F - JT04 V04.4
+# Aruba 2930F - JT04 V04.8
 # Preflight + verification SSH + simulation activation
 #
 # Modes :
 #   simulate   : preflight local uniquement
 #   verify_ssh : preflight + SSH + simulation activation
-#
-# AUCUNE modification du boot.
-# AUCUN transfert de firmware.
-# AUCUN redemarrage.
+#   activate   : activation Secondary reelle SW-2, apres les autorisations
+# Hors activate : aucune modification ni reboot. Aucun transfert dans JT04.
 #
 # Le Limit est choisi au lancement du workflow AWX.
 # ============================================================
@@ -20,7 +18,7 @@
 # PHASE 1 - PREFLIGHT LOCAL MULTI-SWITCH
 # ============================================================
 
-- name: JT04 V04.4 - Phase 1 - Preflight local multi-switch
+- name: JT04 V04.8 - Phase 1 - Preflight local multi-switch
   hosts: all
   gather_facts: false
   strategy: linear
@@ -56,6 +54,8 @@
           - device_vendor | default('') | lower == 'aruba'
           - inventory_hostname in aruba_firmware_devices
           - jt04_mode in ['simulate', 'verify_ssh', 'activate']
+          - jt04_mode != 'activate' or ansible_play_hosts_all == ['CSE-LAB-B01-ARU-SW-2']
+          - jt04_mode != 'activate' or (lab_cli_trial_authorized | default(false) | bool)
           - (jt04_activation_authorized | default(false) | bool) == (jt04_reboot_risk_accepted | default(false) | bool)
           - (jt04_mode == 'activate') == (jt04_activation_authorized | default(false) | bool)
           - jt04_source_id is match('^[0-9]+$')
@@ -132,7 +132,7 @@
     - name: Bilan du preflight local
       ansible.builtin.debug:
         msg:
-          - "JT04 V04.4 : preflight valide"
+          - "JT04 V04.8 : preflight valide"
           - "Switch : {{ inventory_hostname }}"
           - "Workflow source JT03 : {{ jt04_source_id }}"
           - "Limit AWX : {{ ansible_limit }}"
@@ -147,7 +147,7 @@
 # PHASE 2 - VERIFICATION SSH
 # ============================================================
 
-- name: JT04 V04.4 - Phase 2 - Verification SSH du lot
+- name: JT04 V04.8 - Phase 2 - Verification SSH du lot
   hosts: all
   gather_facts: false
   strategy: linear
@@ -252,7 +252,7 @@
         - name: Bilan de la verification SSH
           ansible.builtin.debug:
             msg:
-              - "JT04 V04.4 : verification SSH validee"
+              - "JT04 V04.8 : verification SSH validee"
               - "Switch : {{ inventory_hostname }}"
               - "Primary : {{ jt04_primary_live[0] }}"
               - "Secondary : {{ jt04_secondary_live[0] }}"
@@ -267,7 +267,7 @@
 # PHASE 3 - SIMULATION ACTIVATION SECONDARY
 # ============================================================
 
-- name: JT04 V04.4 - Phase 3 - Simulation activation Secondary
+- name: JT04 V04.8 - Phase 3 - Simulation activation Secondary
   hosts: all
   gather_facts: false
   strategy: linear
@@ -298,7 +298,7 @@
               - (jt04_mode == 'activate') == (jt04_activation_authorized | default(false) | bool)
               - (jt04_mode == 'activate') == (jt04_reboot_risk_accepted | default(false) | bool)
             fail_msg: >-
-              JT04 V04.4 refuse : conditions de simulation
+              JT04 V04.8 refuse : conditions de simulation
               non conformes pour {{ inventory_hostname }}.
 
         - name: Verifier que tout le lot est pret
@@ -343,7 +343,7 @@
         - name: Afficher la simulation de l'activation
           ansible.builtin.debug:
             msg:
-              - "JT04 V04.4 : plan d'activation valide"
+              - "JT04 V04.8 : plan d'activation valide"
               - "Switch : {{ inventory_hostname }}"
               - "Firmware cible : {{ jt04_target_version }}"
               - "Image actuellement active : {{ jt04_active_live[0] }}"
@@ -360,7 +360,7 @@
 # Uniquement SW-2, un seul switch par execution.
 # La preuve "reboot_dispatch_uncertain" est ecrite AVANT l'envoi du reboot.
 # Ne JAMAIS relancer automatiquement JT04 si le statut est incertain.
-- name: JT04 V04.7 - Activation Secondary avec verrou anti-rejeu
+- name: JT04 V04.8 - Activation Secondary avec verrou anti-rejeu
   hosts: all
   gather_facts: false
   serial: 1
@@ -385,9 +385,7 @@
               - inventory_hostname in (jt04_allowed_hosts | default([]))
               - jt04_activation_authorized | default(false) | bool
               - jt04_reboot_risk_accepted | default(false) | bool
-              - jt04_secondary_reboot_prompt_validated | default(false) | bool
-              - jt04_secondary_reboot_prompt_regex is defined
-              - jt04_secondary_reboot_prompt_regex | default('') | length > 10
+              - lab_cli_trial_authorized | default(false) | bool
               - jt04_local_preflight_ok | default(false) | bool
               - jt04_ssh_ready | default(false) | bool
               - jt04_target_boot_image == 'Secondary'
@@ -398,6 +396,18 @@
             fail_msg: >-
               Activation interdite : verifier les autorisations, le dialogue
               de confirmation du reboot et l'etat du switch SW-2.
+
+        - name: Verifier que la configuration active est commune aux deux images
+          ansible.netcommon.cli_command:
+            command: show config files
+          register: jt04_config_files
+          changed_when: false
+
+        - name: Refuser une association de configurations inattendue
+          ansible.builtin.assert:
+            that:
+              - jt04_config_files.stdout | regex_findall('(?m)^\s*1\s*\|\s*\*\s*\*\s*\*\s*\|\s*config\s*$') | length == 1
+            fail_msg: "Le profil actif/Primary/Secondary doit etre le meme fichier config (SW-2)."
 
         - name: Verifier si une tentative est deja archivee
           ansible.builtin.stat:
@@ -439,6 +449,11 @@
         - name: Definir Secondary comme boot par defaut
           ansible.netcommon.cli_command:
             command: boot set-default flash secondary
+            prompt:
+              - '(?is)default\s+flash\s+image\s+to\s+boot\s+from\s+secondary\s+image\.\s*Hereafter,.*?Do\s+you\s+want\s+to\s+continue\s*\[y/n\]\?'
+            answer:
+              - 'y'
+            check_all: true
           changed_when: true
 
         - name: Relire show flash apres changement du boot par defaut
@@ -460,6 +475,36 @@
             fail_msg: >-
               Boot Secondary non confirme par show flash : aucun reboot demande.
 
+        - name: Sauvegarder la configuration en cours avant redemarrage
+          ansible.netcommon.cli_command:
+            command: show running-config
+          register: jt04_running_config
+          changed_when: false
+          no_log: true
+
+        - name: Archiver la configuration juste avant la sauvegarde
+          ansible.builtin.copy:
+            dest: "{{ jt04_activation_dir }}/running_config_before_jt04.txt"
+            content: |
+              {{ jt04_running_config.stdout }}
+            mode: '0600'
+          delegate_to: localhost
+          vars: {ansible_connection: local}
+          no_log: true
+
+        - name: Enregistrer la configuration avec write memory
+          ansible.netcommon.cli_command:
+            command: write memory
+          register: jt04_write_memory
+          changed_when: true
+
+        - name: Refuser une erreur explicite de sauvegarde
+          ansible.builtin.assert:
+            that:
+              - jt04_write_memory.stdout is defined
+              - jt04_write_memory.stdout | regex_search('(?i)(invalid input|failed|error|not saved|incomplete command|permission denied)') is none
+            fail_msg: "Sauvegarde non confirmee : reboot interdit."
+
         - name: Archiver l'etat incertain AVANT le reboot
           ansible.builtin.copy:
             dest: "{{ jt04_activation_file }}"
@@ -474,7 +519,7 @@
           ansible.netcommon.cli_command:
             command: boot system flash secondary
             prompt:
-              - "{{ jt04_secondary_reboot_prompt_regex }}"
+              - '(?is)System\s+will\s+be\s+rebooted\s+from\s+secondary\s+image\.\s*Do\s+you\s+want\s+to\s+continue\s*\[y/n\]\?'
             answer:
               - 'y'
             check_all: true
@@ -482,6 +527,9 @@
           vars:
             ansible_command_timeout: 180
           changed_when: true
+          # La fermeture SSH est attendue lors du reboot. Seul le postcheck prouve la transition.
+          ignore_errors: true
+          ignore_unreachable: true
 
         - name: Archiver le retour de la commande de reboot
           ansible.builtin.copy:
@@ -492,3 +540,6 @@
           delegate_to: localhost
           vars:
             ansible_connection: local
+          when:
+            - jt04_reboot_cli is succeeded
+            - not (jt04_reboot_cli.unreachable | default(false) | bool)

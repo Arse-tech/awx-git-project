@@ -53,9 +53,12 @@
         command: show version
       register: version_after
       changed_when: false
-      retries: 12
+      retries: 20
       delay: 15
-      until: version_after is succeeded
+      until:
+        - version_after is succeeded
+        - (version_after.stdout | default('') | regex_findall('(?im)^Boot Image:\s*(Primary|Secondary)\s*$')) == ['Secondary']
+        - (version_after.stdout | default('') | regex_findall('(?m)^\s*(WC\.\d+\.\d+\.\d+)\s*$')) == [aruba_firmware_target.version]
     - name: Lire show flash
       ansible.netcommon.cli_command:
         command: show flash

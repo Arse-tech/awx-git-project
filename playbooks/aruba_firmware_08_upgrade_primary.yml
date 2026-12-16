@@ -1,5 +1,5 @@
 ---
-# JT08 V08.0 - Primary SW-2. Simulation par defaut.
+# JT08 V08.1 - Primary SW-2. Simulation par defaut.
 # Aucune modification du boot ni reboot. Ne jamais rejouer une copie incertaine automatiquement.
 - name: JT08 - Controle et transfert eventuel vers Primary
   hosts: all
@@ -147,9 +147,7 @@
             that:
               - jt08_primary_transfer_authorized | default(false) | bool
               - jt08_primary_flash_risk_accepted | default(false) | bool
-              - jt08_primary_prompt_validated | default(false) | bool
-              - jt08_primary_prompt_regex is defined
-              - (jt08_primary_prompt_regex | default('') | length) > 10
+              - lab_cli_trial_authorized | default(false) | bool
               - not (prior_attempt.stat.exists | default(false) | bool)
             fail_msg: "Ecriture Primary non autorisee ou tentative precedente : STOP."
 
@@ -168,6 +166,82 @@
               - image_stat.stat.isreg | default(false) | bool
               - image_stat.stat.size | int == expected_size
               - image_stat.stat.checksum == expected_sha256
+
+        - name: Exiger le fichier de retour arriere WC.16.11.0021 avant effacement
+          ansible.builtin.stat:
+            path: /awx-storage/firmwares/aruba/2930F/WC_16_11_0021.swi
+            checksum_algorithm: sha256
+            get_checksum: true
+          register: rollback_image
+          delegate_to: localhost
+          vars: {ansible_connection: local}
+
+        - name: Confirmer la disponibilite de l'ancienne image
+          ansible.builtin.assert:
+            that:
+              - rollback_image.stat.isreg | default(false) | bool
+              - rollback_image.stat.readable | default(false) | bool
+              - rollback_image.stat.size | default(0) | int == 30257345
+              - rollback_image.stat.checksum | default('') | length == 64
+            fail_msg: "L'image de retour arriere .0021 manque ou sa taille differe. Primary conservee."
+
+        - name: Verifier les deux images servies actuellement par TFTP
+          delegate_to: localhost
+          vars: {ansible_connection: local}
+          block:
+            - name: Creer le repertoire temporaire pour les lectures TFTP
+              ansible.builtin.tempfile:
+                state: directory
+              register: jt08_tmp
+            - name: Telecharger cible et image de repli sans ecrire sur le switch
+              ansible.builtin.command:
+                argv:
+                  - timeout
+                  - '180'
+                  - tftp
+                  - -m
+                  - binary
+                  - "{{ firmware_tftp_server }}"
+                  - -c
+                  - get
+                  - "{{ item.remote }}"
+                  - "{{ jt08_tmp.path }}/{{ item.filename }}"
+              loop:
+                - {remote: "{{ firmware_tftp_path }}", filename: target.swi}
+                - {remote: aruba/2930F/WC_16_11_0021.swi, filename: rollback.swi}
+              register: jt08_download
+              changed_when: false
+              failed_when: jt08_download.rc != 0 or 'transfer timed out' in (jt08_download.stdout | default('') | lower)
+            - name: Mesurer les deux fichiers recus
+              ansible.builtin.stat:
+                path: "{{ jt08_tmp.path }}/{{ item }}"
+                checksum_algorithm: sha256
+                get_checksum: true
+              loop: [target.swi, rollback.swi]
+              register: jt08_download_stats
+            - name: Exiger correspondance des fichiers servis et des fichiers locaux
+              ansible.builtin.assert:
+                that:
+                  - jt08_download_stats.results[0].stat.size | default(0) | int == expected_size
+                  - jt08_download_stats.results[0].stat.checksum | default('') == expected_sha256
+                  - jt08_download_stats.results[1].stat.size | default(0) | int == 30257345
+                  - jt08_download_stats.results[1].stat.checksum | default('') == rollback_image.stat.checksum
+                fail_msg: "Image TFTP cible ou de repli non conforme : Primary conservee."
+          always:
+            - name: Supprimer les fichiers temporaires
+              ansible.builtin.file:
+                path: "{{ jt08_tmp.path }}"
+                state: absent
+              when: jt08_tmp is defined and jt08_tmp.path is defined
+
+        - name: Archiver les empreintes des fichiers avant ecriture
+          ansible.builtin.copy:
+            dest: "{{ report_dir }}/primary_recovery_images.json"
+            mode: '0600'
+            content: |
+              {{ {'workflow_id':workflow_id,'target_sha256':expected_sha256,'rollback_version':'WC.16.11.0021','rollback_size':rollback_image.stat.size,'rollback_sha256_computed':rollback_image.stat.checksum,'rollback_vendor_hash_verified':false,'tftp_matches_local':true} | to_nice_json }}
+          delegate_to: localhost
+          vars: {ansible_connection: local}
 
         - name: Verrou NFS persistant jt08 - aucun rejeu entre workflows
           ansible.builtin.command:
@@ -194,13 +268,26 @@
           ansible.netcommon.cli_command:
             command: "copy tftp flash {{ firmware_tftp_server }} {{ firmware_tftp_path }} primary"
             prompt:
-              - "{{ jt08_primary_prompt_regex }}"
+              - '(?is)The primary (?:OS\s+)?image will be deleted[.,]\s*Continue\s*(?:\(y/n\)|\[y/n\])\?'
             answer: ['y']
             check_all: true
           register: copy_result
           vars: {ansible_command_timeout: 1200}
           changed_when: true
           when: primary_live[0] != aruba_firmware_target.version
+
+        - name: Rejeter une erreur manifeste du transfert
+          ansible.builtin.assert:
+            that:
+              - copy_result.stdout is defined
+              - copy_result.stdout | regex_search('(?i)(transport error|peer unreachable|error in sending|timed out|invalid input|failed)') is none
+          when: primary_live[0] != aruba_firmware_target.version
+
+        - name: Relire show version apres transfert
+          ansible.netcommon.cli_command:
+            command: show version
+          register: version_after
+          changed_when: false
 
         - name: Relire show flash apres transfert
           ansible.netcommon.cli_command:
@@ -214,6 +301,11 @@
             secondary_after: "{{ flash_after.stdout | regex_findall('(?im)^Secondary Image\\s*:\\s*\\d+\\s+\\S+\\s+(WC\\.\\d+\\.\\d+\\.\\d+)') }}"
             default_after: "{{ flash_after.stdout | regex_findall('(?im)^Default Boot Image\\s*:\\s*(Primary|Secondary)\\s*$') }}"
 
+            running_after: "{{ version_after.stdout | regex_findall('(?m)^\\s*(WC\\.\\d+\\.\\d+\\.\\d+)\\s*$') }}"
+            active_after: "{{ version_after.stdout | regex_findall('(?im)^Boot Image:\\s*(Primary|Secondary)\\s*$') }}"
+            primary_size_after: "{{ flash_after.stdout | regex_findall('(?im)^Primary Image\\s*:\\s*(\\d+)') }}"
+            secondary_size_after: "{{ flash_after.stdout | regex_findall('(?im)^Secondary Image\\s*:\\s*(\\d+)') }}"
+
         - name: Exiger Primary cible, Secondary intacte et boot inchange
           ansible.builtin.assert:
             that:
@@ -223,6 +315,10 @@
               - primary_after[0] == aruba_firmware_target.version
               - secondary_after[0] == aruba_firmware_target.version
               - default_after[0] == 'Secondary'
+              - running_after == [aruba_firmware_target.version]
+              - active_after == ['Secondary']
+              - primary_size_after == [expected_size | string]
+              - secondary_size_after == [expected_size | string]
             fail_msg: "Etat final incertain : STOP et verification manuelle, jamais de retry aveugle."
 
         - name: Archiver la verification de Primary sans reboot
@@ -230,7 +326,7 @@
             dest: "{{ report_path }}"
             mode: '0600'
             content: |
-              {{ {'stage':'jt08_primary_upgrade','status':'primary_image_verified','workflow_id':workflow_id,'hostname':inventory_hostname,'selected_hosts':ansible_play_hosts_all | sort,'target_version':aruba_firmware_target.version,'primary':primary_after[0],'secondary':secondary_after[0],'active_image':'Secondary','default_image':default_after[0],'reboot_requested':false,'primary_version_verified':true,'primary_binary_hash_on_device_verified':false} | to_nice_json }}
+              {{ {'stage':'jt08_primary_upgrade','status':'primary_image_verified','workflow_id':workflow_id,'hostname':inventory_hostname,'selected_hosts':ansible_play_hosts_all | sort,'target_version':aruba_firmware_target.version,'primary':primary_after[0],'secondary':secondary_after[0],'active_image':active_after[0],'running':running_after[0],'default_image':default_after[0],'reboot_requested':false,'primary_version_verified':true,'primary_binary_hash_on_device_verified':false} | to_nice_json }}
           delegate_to: localhost
           vars: {ansible_connection: local}
 

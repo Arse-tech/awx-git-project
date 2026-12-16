@@ -107,9 +107,10 @@
         port: "{{ ansible_port | default(22) | int }}"
         state: started
         connect_timeout: 5
-        delay: 20
+        delay: 60
         sleep: 10
         timeout: 900
+        search_regex: 'SSH-[0-9]+\.[0-9]+'
     - name: Enregistrer l'accessibilite TCP seulement
       ansible.builtin.copy:
         dest: "{{ report_dir }}/wait_ssh_v05.json"
