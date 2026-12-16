@@ -1,1 +1,179 @@
+---
+# Reprise explicite et locale. Ne change ni flash, ni boot, ni verrou.
+# Utilise les preuves du workflow historique et le snapshot du workflow actuel.
+- name: Exiger le perimetre de reprise SW-2
+  ansible.builtin.assert:
+    that:
+      - (awx_workflow_job_id | default('') | string) is match('^[0-9]+$')
+      - (jt06_resume_source_workflow_id | default('') | string) is match('^[0-9]+$')
+      - (jt06_resume_source_workflow_id | int) < (awx_workflow_job_id | int)
+      - ansible_play_hosts_all == ['CSE-LAB-B01-ARU-SW-2']
+      - inventory_hostname == 'CSE-LAB-B01-ARU-SW-2'
+      - ansible_limit | default('') | trim == inventory_hostname
+      - inventory_hostname in (jt04_allowed_hosts | default([]))
+      - inventory_hostname in aruba_firmware_devices
+      - device_vendor | default('') | lower == 'aruba'
+      - aruba_firmware_target.version == 'WC.16.11.0030'
+      - jt03_test_failure_host | default('') | length == 0
+    fail_msg: "Reprise interdite : contexte source/selection non conforme."
 
+- name: Determiner les repertoires de reprise
+  ansible.builtin.set_fact:
+    resume_current_id: "{{ awx_workflow_job_id | string }}"
+    resume_source_id: "{{ jt06_resume_source_workflow_id | string }}"
+    resume_current_dir: "/awx-storage/reports/aruba/{{ inventory_hostname }}/workflow-{{ awx_workflow_job_id }}"
+    resume_source_dir: "/awx-storage/reports/aruba/{{ inventory_hostname }}/workflow-{{ jt06_resume_source_workflow_id }}"
+
+- name: Exiger le montage NFS
+  ansible.builtin.command: mountpoint -q /awx-storage
+  changed_when: false
+  delegate_to: localhost
+  vars:
+    ansible_connection: local
+
+- name: Lire les preuves historiques et les controles du nouveau workflow
+  ansible.builtin.slurp:
+    src: "{{ item }}"
+  loop:
+    - "{{ resume_source_dir }}/secondary_upgrade_v037.json"
+    - "{{ resume_source_dir }}/activation_v047.json"
+    - "{{ resume_source_dir }}/reconciliation_v01.json"
+    - "{{ resume_source_dir }}/wait_ssh_v05.json"
+    - "{{ resume_current_dir }}/precheck_snapshot.json"
+    - "{{ resume_current_dir }}/preparation_v23.json"
+  register: resume_reports_raw
+  delegate_to: localhost
+  vars:
+    ansible_connection: local
+  no_log: true
+
+- name: Decoder les preuves sans afficher la configuration
+  ansible.builtin.set_fact:
+    resume_jt03: "{{ resume_reports_raw.results[0].content | b64decode | from_json }}"
+    resume_jt04: "{{ resume_reports_raw.results[1].content | b64decode | from_json }}"
+    resume_jt04b: "{{ resume_reports_raw.results[2].content | b64decode | from_json }}"
+    resume_jt05: "{{ resume_reports_raw.results[3].content | b64decode | from_json }}"
+    resume_jt01_new: "{{ resume_reports_raw.results[4].content | b64decode | from_json }}"
+    resume_jt02_new: "{{ resume_reports_raw.results[5].content | b64decode | from_json }}"
+  no_log: true
+
+- name: Exiger la provenance de toutes les preuves historiques
+  ansible.builtin.assert:
+    that:
+      - item.workflow_id | default('') | string == resume_source_id
+      - item.hostname | default('') == inventory_hostname
+      - item.selected_hosts | default([]) | sort == ansible_play_hosts_all | sort
+  loop: "{{ [resume_jt03, resume_jt04, resume_jt04b, resume_jt05] }}"
+  no_log: true
+
+- name: Confirmer le transfert et la tentative Secondary historiques
+  ansible.builtin.assert:
+    that:
+      - resume_jt03.stage | default('') == 'jt03_secondary_v037'
+      - resume_jt03.status | default('') == 'passed_verified'
+      - resume_jt03.schema_version | default(0) | int == 1
+      - resume_jt03.primary_after | default('') == aruba_firmware_devices[inventory_hostname].primary_before
+      - resume_jt03.secondary_after | default('') == aruba_firmware_target.version
+      - resume_jt03.running_after | default('') == aruba_firmware_devices[inventory_hostname].running_before
+      - resume_jt03.active_after | default('') == 'Primary'
+      - resume_jt03.default_after | default('') == 'Primary'
+      - resume_jt03.post_transfer_verified | default(false) | bool
+      - (resume_jt03.transfer_executed | default(false) | bool) or (resume_jt03.already_up_to_date | default(false) | bool)
+      - not (resume_jt03.reboot_executed | default(true) | bool)
+      - resume_jt04.stage | default('') == 'jt04_activation'
+      - resume_jt04.status | default('') in ['reboot_dispatch_uncertain', 'reboot_command_returned']
+      - resume_jt04.target_version | default('') == aruba_firmware_target.version
+      - resume_jt04.default_boot_verified | default('') == 'Secondary'
+      - resume_jt04.manual_reconciliation_required | default(false) | bool
+      - not (resume_jt04.reboot_confirmed | default(true) | bool)
+      - resume_jt04b.stage | default('') == 'jt04b_reconciliation'
+      - resume_jt04b.schema_version | default(0) | int == 1
+      - resume_jt04b.status | default('') == 'observation_authorized'
+      - resume_jt04b.source_activation_status | default('') == resume_jt04.status
+      - resume_jt04b.target_version | default('') == aruba_firmware_target.version
+      - resume_jt04b.default_boot_verified | default('') == 'Secondary'
+      - resume_jt04b.ssh_observation_authorized | default(false) | bool
+      - not (resume_jt04b.reboot_confirmed | default(true) | bool)
+      - not (resume_jt04b.switch_modified_by_jt04b | default(true) | bool)
+      - resume_jt05.stage | default('') == 'jt05_wait_ssh'
+      - resume_jt05.status | default('') == 'ssh_port_reachable'
+      - resume_jt05.ssh_port_reachable | default(false) | bool
+      - resume_jt05.requires_jt06_verification | default(false) | bool
+      - resume_jt05.activation_report_status | default('') == resume_jt04.status
+      - resume_jt05.reconciliation_status | default('') == resume_jt04b.status
+    fail_msg: "Reprise interdite : preuve historique invalide ou absente."
+
+- name: Exiger le nouveau precheck et la preparation
+  ansible.builtin.assert:
+    that:
+      - resume_jt01_new.stage | default('') == 'jt01_precheck'
+      - resume_jt01_new.status | default('') == 'passed'
+      - resume_jt01_new.schema_version | default(0) | int == 1
+      - resume_jt01_new.workflow_id | default('') | string == resume_current_id
+      - resume_jt01_new.hostname | default('') == inventory_hostname
+      - resume_jt01_new.selected_hosts | default([]) | sort == ansible_play_hosts_all | sort
+      - resume_jt01_new.device_vendor | default('') | lower == 'aruba'
+      - resume_jt01_new.initial_firmware.primary == aruba_firmware_devices[inventory_hostname].primary_before
+      - resume_jt01_new.initial_firmware.secondary == aruba_firmware_target.version
+      - resume_jt01_new.initial_firmware.running == aruba_firmware_target.version
+      - resume_jt01_new.initial_firmware.boot_image == 'Secondary'
+      - resume_jt01_new.initial_firmware.default_boot == 'Secondary'
+      - resume_jt02_new.stage | default('') == 'jt02_preparation_v23'
+      - resume_jt02_new.status | default('') == 'passed'
+      - resume_jt02_new.workflow_id | default('') | string == resume_current_id
+      - resume_jt02_new.hostname | default('') == inventory_hostname
+      - resume_jt02_new.selected_hosts | default([]) | sort == ansible_play_hosts_all | sort
+      - resume_jt02_new.initial_firmware == resume_jt01_new.initial_firmware
+      - resume_jt02_new.firmware_target | default('') == aruba_firmware_target.version
+      - resume_jt02_new.firmware_sha256 | default('') == aruba_firmware_target.sha256
+      - resume_jt02_new.firmware_size | default(0) | int == aruba_firmware_target.size_bytes | int
+      - resume_jt02_new.precheck_snapshot_path | default('') == resume_current_dir ~ '/precheck_snapshot.json'
+      - not (resume_jt02_new.transfer_executed | default(true) | bool)
+      - not (resume_jt02_new.reboot_executed | default(true) | bool)
+    fail_msg: "Reprise interdite : le nouveau JT01 ne confirme pas Secondary active, ou JT02 est invalide."
+
+- name: Exiger la coherence de la chaine de reprise
+  when: resume_previous_stage | length > 0
+  block:
+    - name: Lire la preuve du noeud precedent du workflow actuel
+      ansible.builtin.slurp:
+        src: "{{ resume_current_dir }}/resume_{{ resume_previous_stage }}.json"
+      register: resume_prev_raw
+      delegate_to: localhost
+      vars:
+        ansible_connection: local
+      no_log: true
+
+    - name: Decoder la preuve du noeud precedent
+      ansible.builtin.set_fact:
+        resume_prev: "{{ resume_prev_raw.content | b64decode | from_json }}"
+      no_log: true
+
+    - name: Refuser toute rupture de la chaine
+      ansible.builtin.assert:
+        that:
+          - resume_prev.stage == resume_previous_stage
+          - resume_prev.status == 'previous_stage_reused'
+          - resume_prev.workflow_id | string == resume_current_id
+          - resume_prev.source_workflow_id | string == resume_source_id
+          - resume_prev.hostname == inventory_hostname
+          - resume_prev.selected_hosts | sort == ansible_play_hosts_all | sort
+          - not (resume_prev.device_modified | bool)
+          - not (resume_prev.reboot_executed | bool)
+
+- name: Archiver la reutilisation sans inventer un transfert ou un reboot
+  ansible.builtin.copy:
+    dest: "{{ resume_current_dir }}/resume_{{ resume_stage }}.json"
+    mode: '0600'
+    content: |
+      {{ {'schema_version':1,'stage':resume_stage,'status':'previous_stage_reused','workflow_id':resume_current_id,'source_workflow_id':resume_source_id,'hostname':inventory_hostname,'selected_hosts':ansible_play_hosts_all | sort,'device_modified':false,'reboot_executed':false,'requires_live_jt06':true} | to_nice_json }}
+  delegate_to: localhost
+  vars:
+    ansible_connection: local
+
+- name: Afficher le bilan du noeud reutilise
+  ansible.builtin.debug:
+    msg:
+      - "{{ resume_stage }} : preuves historiques reutilisees depuis workflow {{ resume_source_id }}"
+      - "Aucun transfert, aucune modification du boot ni redemarrage dans ce noeud."
+      - "JT06 devra encore verifier l'etat reel en SSH."
