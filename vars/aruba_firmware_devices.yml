@@ -51,3 +51,7 @@ jt04_target_boot_image: "Secondary"
 # Option B : Secondary deviendra l'image par defaut
 # uniquement lors d'une future activation autorisee.
 jt04_change_default_boot: true
+
+# Acceptation explicite du premier essai des dialogues CLI documentes
+# sur SW-2 ; ce n'est pas une affirmation de test reel deja effectue.
+lab_cli_trial_authorized: false
