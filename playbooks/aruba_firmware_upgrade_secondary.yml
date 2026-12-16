@@ -34,6 +34,18 @@
     # Une autre version exige une validation explicite du chemin de migration Aruba.
     transfer_validated_running_versions:
       - WC.16.11.0021
+  pre_tasks:
+    - name: Reprise explicite de JT03 sans nouvelle intervention
+      ansible.builtin.include_tasks: tasks/aruba_resume_secondary.yml
+      vars:
+        resume_stage: 'jt03'
+        resume_previous_stage: ''
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
+    - name: Ne pas rejouer ce traitement en mode reprise validee
+      ansible.builtin.meta: end_play
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
   tasks:
     - name: Definir le mode de traitement
       ansible.builtin.set_fact:
@@ -319,6 +331,11 @@
     ansible_connection: ansible.netcommon.network_cli
     ansible_network_os: arubanetworks.aos_switch.arubaoss
     ansible_command_timeout: 120
+  pre_tasks:
+    - name: Ne pas rejouer ce traitement en mode reprise validee
+      ansible.builtin.meta: end_play
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
   tasks:
     - name: Relire l'etat reel en SSH sur chaque switch (mode transfer seulement)
       when: secondary_live_check_requested | default(false) | bool
@@ -424,6 +441,11 @@
     ansible_connection: ansible.netcommon.network_cli
     ansible_network_os: arubanetworks.aos_switch.arubaoss
     ansible_command_timeout: 120
+  pre_tasks:
+    - name: Ne pas rejouer ce traitement en mode reprise validee
+      ansible.builtin.meta: end_play
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
   tasks:
     - name: Archiver Secondary deja a jour apres controle SSH
       when:

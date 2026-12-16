@@ -16,6 +16,18 @@
     report_dir: "{{ archive_root }}/{{ inventory_hostname }}/workflow-{{ workflow_id }}"
     activation_report_path: "{{ report_dir }}/activation_v047.json"
     reconciliation_report_path: "{{ report_dir }}/reconciliation_v01.json"
+  pre_tasks:
+    - name: Reprise explicite de JT05 sans nouvelle intervention
+      ansible.builtin.include_tasks: tasks/aruba_resume_secondary.yml
+      vars:
+        resume_stage: 'jt05'
+        resume_previous_stage: 'jt04b'
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
+    - name: Ne pas rejouer ce traitement en mode reprise validee
+      ansible.builtin.meta: end_play
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
   tasks:
     - name: Verifier contexte et perimetre
       ansible.builtin.assert:

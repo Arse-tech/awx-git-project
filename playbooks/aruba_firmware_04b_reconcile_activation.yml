@@ -31,6 +31,18 @@
     activation_report_path: "{{ report_dir }}/activation_v047.json"
     reconciliation_report_path: "{{ report_dir }}/reconciliation_v01.json"
 
+  pre_tasks:
+    - name: Reprise explicite de JT04B sans nouvelle intervention
+      ansible.builtin.include_tasks: tasks/aruba_resume_secondary.yml
+      vars:
+        resume_stage: 'jt04b'
+        resume_previous_stage: 'jt04'
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
+    - name: Ne pas rejouer ce traitement en mode reprise validee
+      ansible.builtin.meta: end_play
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
   tasks:
 
     # ========================================================

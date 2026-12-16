@@ -31,6 +31,18 @@
     ansible_connection: local
     archive_root: /awx-storage/reports/aruba
 
+  pre_tasks:
+    - name: Reprise explicite de JT04 sans nouvelle intervention
+      ansible.builtin.include_tasks: tasks/aruba_resume_secondary.yml
+      vars:
+        resume_stage: 'jt04'
+        resume_previous_stage: 'jt03'
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
+    - name: Ne pas rejouer ce traitement en mode reprise validee
+      ansible.builtin.meta: end_play
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
   tasks:
 
     - name: Definir les parametres de JT04
@@ -161,6 +173,11 @@
     ansible_network_os: arubanetworks.aos_switch.arubaoss
     ansible_command_timeout: 120
 
+  pre_tasks:
+    - name: Ne pas rejouer ce traitement en mode reprise validee
+      ansible.builtin.meta: end_play
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
   tasks:
 
     - name: Verifier si la lecture SSH est demandee
@@ -279,6 +296,11 @@
   vars:
     ansible_connection: local
 
+  pre_tasks:
+    - name: Ne pas rejouer ce traitement en mode reprise validee
+      ansible.builtin.meta: end_play
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
   tasks:
 
     - name: Simuler uniquement apres verification SSH
@@ -376,6 +398,11 @@
     jt04_lock_dir: "/awx-storage/reports/aruba/{{ inventory_hostname }}/lock-jt04-WC.16.11.0030"
     jt04_recover_id: "{{ jt04_recover_preboot_workflow_id | default('') | string }}"
     jt04_recover_dir: "/awx-storage/reports/aruba/{{ inventory_hostname }}/workflow-{{ jt04_recover_id }}"
+  pre_tasks:
+    - name: Ne pas rejouer ce traitement en mode reprise validee
+      ansible.builtin.meta: end_play
+      when: (jt06_resume_source_workflow_id | default('', true) | string | length) > 0
+
   tasks:
     - name: Activation reelle - verrous
       when: jt04_mode | default('') == 'activate'
