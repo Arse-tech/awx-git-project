@@ -1,7 +1,7 @@
 
 ---
 # ============================================================
-# Aruba 2930F - JT04 V04.8
+# Aruba 2930F - JT04 V04.9
 # Preflight + verification SSH + simulation activation
 #
 # Modes :
@@ -18,7 +18,7 @@
 # PHASE 1 - PREFLIGHT LOCAL MULTI-SWITCH
 # ============================================================
 
-- name: JT04 V04.8 - Phase 1 - Preflight local multi-switch
+- name: JT04 V04.9 - Phase 1 - Preflight local multi-switch
   hosts: all
   gather_facts: false
   strategy: linear
@@ -132,7 +132,7 @@
     - name: Bilan du preflight local
       ansible.builtin.debug:
         msg:
-          - "JT04 V04.8 : preflight valide"
+          - "JT04 V04.9 : preflight valide"
           - "Switch : {{ inventory_hostname }}"
           - "Workflow source JT03 : {{ jt04_source_id }}"
           - "Limit AWX : {{ ansible_limit }}"
@@ -147,7 +147,7 @@
 # PHASE 2 - VERIFICATION SSH
 # ============================================================
 
-- name: JT04 V04.8 - Phase 2 - Verification SSH du lot
+- name: JT04 V04.9 - Phase 2 - Verification SSH du lot
   hosts: all
   gather_facts: false
   strategy: linear
@@ -252,7 +252,7 @@
         - name: Bilan de la verification SSH
           ansible.builtin.debug:
             msg:
-              - "JT04 V04.8 : verification SSH validee"
+              - "JT04 V04.9 : verification SSH validee"
               - "Switch : {{ inventory_hostname }}"
               - "Primary : {{ jt04_primary_live[0] }}"
               - "Secondary : {{ jt04_secondary_live[0] }}"
@@ -267,7 +267,7 @@
 # PHASE 3 - SIMULATION ACTIVATION SECONDARY
 # ============================================================
 
-- name: JT04 V04.8 - Phase 3 - Simulation activation Secondary
+- name: JT04 V04.9 - Phase 3 - Simulation activation Secondary
   hosts: all
   gather_facts: false
   strategy: linear
@@ -298,7 +298,7 @@
               - (jt04_mode == 'activate') == (jt04_activation_authorized | default(false) | bool)
               - (jt04_mode == 'activate') == (jt04_reboot_risk_accepted | default(false) | bool)
             fail_msg: >-
-              JT04 V04.8 refuse : conditions de simulation
+              JT04 V04.9 refuse : conditions de simulation
               non conformes pour {{ inventory_hostname }}.
 
         - name: Verifier que tout le lot est pret
@@ -343,7 +343,7 @@
         - name: Afficher la simulation de l'activation
           ansible.builtin.debug:
             msg:
-              - "JT04 V04.8 : plan d'activation valide"
+              - "JT04 V04.9 : plan d'activation valide"
               - "Switch : {{ inventory_hostname }}"
               - "Firmware cible : {{ jt04_target_version }}"
               - "Image actuellement active : {{ jt04_active_live[0] }}"
@@ -360,7 +360,7 @@
 # Uniquement SW-2, un seul switch par execution.
 # La preuve "reboot_dispatch_uncertain" est ecrite AVANT l'envoi du reboot.
 # Ne JAMAIS relancer automatiquement JT04 si le statut est incertain.
-- name: JT04 V04.8 - Activation Secondary avec verrou anti-rejeu
+- name: JT04 V04.9 - Activation Secondary avec verrou anti-rejeu
   hosts: all
   gather_facts: false
   serial: 1
@@ -373,6 +373,9 @@
     ansible_command_timeout: 120
     jt04_activation_dir: "/awx-storage/reports/aruba/{{ inventory_hostname }}/workflow-{{ awx_workflow_job_id }}"
     jt04_activation_file: "{{ jt04_activation_dir }}/activation_v047.json"
+    jt04_lock_dir: "/awx-storage/reports/aruba/{{ inventory_hostname }}/lock-jt04-WC.16.11.0030"
+    jt04_recover_id: "{{ jt04_recover_preboot_workflow_id | default('') | string }}"
+    jt04_recover_dir: "/awx-storage/reports/aruba/{{ inventory_hostname }}/workflow-{{ jt04_recover_id }}"
   tasks:
     - name: Activation reelle - verrous
       when: jt04_mode | default('') == 'activate'
@@ -425,11 +428,105 @@
               Fichier de tentative deja present. Ne pas relancer le reboot.
               Examiner manuellement le switch et {{ jt04_activation_file }}.
 
+        # Reprise exceptionnelle, uniquement avant tout envoi de reboot.
+        # Les phases 1-3 et les assertions ci-dessus exigent deja la lecture
+        # SSH : Primary active et par defaut, Secondary cible, SW-2 seul.
+        # L'operateur doit avoir verifie que l'ancien workflow est termine
+        # et qu'aucun autre workflow ne travaille sur le switch.
+        - name: Recuperer une tentative pre-reboot explicitement identifiee
+          when: jt04_recover_id | length > 0
+          block:
+            - name: Refuser un identifiant non numerique ou non anterieur
+              ansible.builtin.assert:
+                that:
+                  - jt04_recover_id is match('^[0-9]+$')
+                  - jt04_recover_id | int < awx_workflow_job_id | int
+                  - jt04_active_live == ['Primary']
+                  - jt04_default_live == ['Primary']
+                  - jt04_secondary_live == [jt04_target_version]
+
+            - name: Examiner le rapport de la tentative precedente
+              ansible.builtin.stat:
+                path: "{{ jt04_recover_dir }}/activation_v047.json"
+                follow: false
+              register: jt04_recover_stat
+              delegate_to: localhost
+              vars: {ansible_connection: local}
+
+            - name: Examiner le verrou JT04 existant
+              ansible.builtin.stat:
+                path: "{{ jt04_lock_dir }}"
+                follow: false
+              register: jt04_lock_stat
+              delegate_to: localhost
+              vars: {ansible_connection: local}
+
+            - name: Exiger un rapport et un verrou coherents et non symboliques
+              ansible.builtin.assert:
+                that:
+                  - jt04_recover_stat.stat.isreg | default(false) | bool
+                  - jt04_lock_stat.stat.isdir | default(false) | bool
+                  - jt04_lock_stat.stat.mtime | float <= jt04_recover_stat.stat.mtime | float
+                fail_msg: "Verrou absent, plus recent que le rapport, ou rapport absent : aucune reprise."
+
+            - name: Lire le rapport precedent sans le modifier
+              ansible.builtin.slurp:
+                src: "{{ jt04_recover_dir }}/activation_v047.json"
+              register: jt04_recover_raw
+              delegate_to: localhost
+              vars: {ansible_connection: local}
+              no_log: true
+
+            - name: Decoder le rapport precedent
+              ansible.builtin.set_fact:
+                jt04_recover_report: "{{ jt04_recover_raw.content | b64decode | from_json }}"
+              no_log: true
+
+            - name: Exiger une tentative arretee AVANT tout reboot
+              ansible.builtin.assert:
+                that:
+                  - jt04_recover_report.stage | default('') == 'jt04_activation'
+                  - jt04_recover_report.workflow_id | default('') | string == jt04_recover_id
+                  - jt04_recover_report.hostname | default('') == inventory_hostname
+                  - jt04_recover_report.selected_hosts | default([]) | sort == ansible_play_hosts_all | sort
+                  - jt04_recover_report.target_version | default('') == jt04_target_version
+                  - jt04_recover_report.status | default('') == 'activation_started'
+                  - not (jt04_recover_report.reboot_confirmed | default(true) | bool)
+                  - not (jt04_recover_report.manual_reconciliation_required | default(false) | bool)
+                  - jt04_recover_report.default_boot_verified is not defined
+                fail_msg: "Tentative non strictement pre-reboot : verrou conserve, aucun rejeu."
+
+            - name: Consommer une seule fois le droit de reprise de cette tentative
+              ansible.builtin.command:
+                argv:
+                  - mkdir
+                  - "{{ jt04_recover_dir }}/jt04_recovery_claim"
+              delegate_to: localhost
+              vars: {ansible_connection: local}
+              changed_when: true
+
+            - name: Archiver le rattachement de la reprise au nouveau workflow
+              ansible.builtin.copy:
+                dest: "{{ jt04_recover_dir }}/jt04_recovery_claim/new_workflow_id.txt"
+                content: "{{ awx_workflow_job_id | string }}"
+                mode: '0600'
+              delegate_to: localhost
+              vars: {ansible_connection: local}
+
+            - name: Liberer seulement le verrou vide de la tentative pre-reboot
+              ansible.builtin.command:
+                argv:
+                  - rmdir
+                  - "{{ jt04_lock_dir }}"
+              delegate_to: localhost
+              vars: {ansible_connection: local}
+              changed_when: true
+
         - name: Verrou NFS persistant jt04 - aucun rejeu entre workflows
           ansible.builtin.command:
             argv:
               - mkdir
-              - "/awx-storage/reports/aruba/{{ inventory_hostname }}/lock-jt04-WC.16.11.0030"
+              - "{{ jt04_lock_dir }}"
           delegate_to: localhost
           vars:
             ansible_connection: local
@@ -450,10 +547,10 @@
           ansible.netcommon.cli_command:
             command: boot set-default flash secondary
             prompt:
-              - '(?is)default\s+flash\s+image\s+to\s+boot\s+from\s+secondary\s+image\.\s*Hereafter,.*?Do\s+you\s+want\s+to\s+continue\s*\[y/n\]\?'
+              - '(?im)(?:do\s+you\s+want\s+to\s+continue|^[ \t]*continue)\s*(?:\[\s*y\s*/\s*n\s*\]|\(\s*y\s*/\s*n\s*\))\s*\?'
             answer:
               - 'y'
-            check_all: true
+            check_all: false
           changed_when: true
 
         - name: Relire show flash apres changement du boot par defaut
@@ -519,10 +616,10 @@
           ansible.netcommon.cli_command:
             command: boot system flash secondary
             prompt:
-              - '(?is)System\s+will\s+be\s+rebooted\s+from\s+secondary\s+image\.\s*Do\s+you\s+want\s+to\s+continue\s*\[y/n\]\?'
+              - '(?im)(?:do\s+you\s+want\s+to\s+continue|^[ \t]*continue)\s*(?:\[\s*y\s*/\s*n\s*\]|\(\s*y\s*/\s*n\s*\))\s*\?'
             answer:
               - 'y'
-            check_all: true
+            check_all: false
           register: jt04_reboot_cli
           vars:
             ansible_command_timeout: 180
