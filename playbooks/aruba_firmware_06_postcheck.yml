@@ -1,9 +1,9 @@
 ---
-# JT06 V06.4 - Postcheck apres activation Secondary, lecture seule.
+# JT06 V06.5 - Postcheck apres activation Secondary, lecture seule.
 # Valide firmware/boot; ne constitue pas une preuve independante de reboot.
 # Reprise explicite depuis un workflow anterieur uniquement pour SW-2.
 # En fonctionnement normal, aucune variable de reprise a definir.
-- name: JT06 V06.4 - Verifier firmware Secondary en SSH
+- name: JT06 V06.5 - Verifier firmware Secondary en SSH
   hosts: all
   gather_facts: false
   strategy: linear
@@ -17,6 +17,7 @@
     workflow_id: "{{ awx_workflow_job_id | default('', true) | string }}"
     report_dir: "/awx-storage/reports/aruba/{{ inventory_hostname }}/workflow-{{ workflow_id }}"
     jt06_source_id: "{{ jt06_resume_source_workflow_id | default(workflow_id, true) | string }}"
+    jt06_resume_marker_path: "/awx-storage/reports/aruba/{{ inventory_hostname }}/workflow-{{ awx_workflow_job_id | default('', true) }}/resume_jt05.json"
     jt06_source_dir: "/awx-storage/reports/aruba/{{ inventory_hostname }}/workflow-{{ jt06_source_id }}"
   tasks:
     - name: Verifier le contexte AWX et le perimetre
@@ -45,14 +46,64 @@
     - name: Verifier les preuves historiques en cas de reprise
       when: jt06_source_id != workflow_id
       block:
+        - name: Afficher le contexte et le chemin exact du marqueur
+          ansible.builtin.debug:
+            msg:
+              - "Workflow AWX actuel : {{ awx_workflow_job_id }}"
+              - "Workflow source : {{ jt06_source_id }}"
+              - "Marqueur JT05 attendu : {{ jt06_resume_marker_path }}"
+
+        - name: Exiger le meme identifiant et repertoire que JT05
+          ansible.builtin.assert:
+            that:
+              - workflow_id | string == awx_workflow_job_id | string
+              - jt06_resume_marker_path == report_dir ~ '/resume_jt05.json'
+            fail_msg: "JT06 : incoherence du repertoire courant. Ne pas reutiliser un marqueur d'un autre workflow."
+
+        - name: Verifier la presence et les droits du marqueur JT05
+          ansible.builtin.stat:
+            path: "{{ jt06_resume_marker_path }}"
+            follow: false
+            get_checksum: false
+            get_mime: false
+            get_attributes: false
+          register: jt06_resume_marker_stat
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+
+        - name: Afficher le diagnostic NFS du marqueur
+          ansible.builtin.debug:
+            msg:
+              - "Fichier present : {{ jt06_resume_marker_stat.stat.exists | default(false) }}"
+              - "Fichier regulier : {{ jt06_resume_marker_stat.stat.isreg | default(false) }}"
+              - "Fichier lisible : {{ jt06_resume_marker_stat.stat.readable | default(false) }}"
+              - "UID proprietaire : {{ jt06_resume_marker_stat.stat.uid | default('inconnu') }}"
+              - "Mode : {{ jt06_resume_marker_stat.stat.mode | default('inconnu') }}"
+
+        - name: Exiger un marqueur JT05 regulier et lisible pour ce lancement
+          ansible.builtin.assert:
+            that:
+              - jt06_resume_marker_stat.stat.exists | default(false) | bool
+              - jt06_resume_marker_stat.stat.isreg | default(false) | bool
+              - jt06_resume_marker_stat.stat.readable | default(false) | bool
+              - jt06_resume_marker_stat.stat.size | default(0) | int > 0
+            fail_msg: >-
+              JT06 refuse : marqueur manquant, non regulier, vide ou non lisible
+              pour le workflow {{ workflow_id }} : {{ jt06_resume_marker_path }}.
+              Ne pas passer a Primary.
+
         - name: Lire le marqueur JT05 du workflow actuel
           ansible.builtin.slurp:
-            src: "{{ report_dir }}/resume_jt05.json"
+            src: "{{ jt06_resume_marker_path }}"
           register: jt06_resume_marker_raw
           delegate_to: localhost
           vars:
             ansible_connection: local
-          no_log: true
+          # Ce marqueur ne contient ni configuration ni mot de passe.
+          # Les erreurs de lecture restent visibles ; les autres rapports
+          # et le decodage restent proteges.
+          no_log: false
 
         - name: Decoder le marqueur JT05
           ansible.builtin.set_fact:
@@ -227,7 +278,7 @@
     - name: Bilan JT06
       ansible.builtin.debug:
         msg:
-          - "JT06 V06.4 : postcheck Secondary valide"
+          - "JT06 V06.5 : postcheck Secondary valide"
           - "Workflow actuel : {{ workflow_id }}"
           - "Workflow source : {{ jt06_source_id }}"
           - "Primary : {{ primary_after[0] }}"
