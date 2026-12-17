@@ -1,8 +1,12 @@
 
 ---
-# JT10 V10.0 - Controle final Primary, lecture seule.
+# JT10 V10.1 - Controle final Primary, lecture seule.
 # Necessite une preuve de tentative JT09 et l'observation effective du boot Primary.
-- name: JT10 - Postcheck final des images Primary et Secondary
+# Mode reprise exceptionnel : job JT10 autonome, en lecture seule, avec
+# jt10_resume_final_workflow_id explicite. Reutilise les preuves JT08/JT09/JT09B,
+# effectue une nouvelle attente TCP SSH et archive un rapport de reprise distinct.
+# En mode normal, JT09C du meme workflow reste obligatoire.
+- name: JT10 V10.1 - Postcheck final des images Primary et Secondary
   hosts: all
   gather_facts: false
   serial: 1
@@ -12,16 +16,29 @@
   vars:
     ansible_connection: ansible.netcommon.network_cli
     ansible_network_os: arubanetworks.aos_switch.arubaoss
-    workflow_id: "{{ awx_workflow_job_id | default('', true) | string }}"
+    jt10_recovery_mode: "{{ (jt10_resume_final_workflow_id | default('', true) | string | length) > 0 }}"
+    workflow_id: "{{ jt10_resume_final_workflow_id | default(awx_workflow_job_id | default('', true), true) | string }}"
+    ansible_command_timeout: 120
     report_dir: "/awx-storage/reports/aruba/{{ inventory_hostname }}/workflow-{{ workflow_id }}"
     target_version: WC.16.11.0030
     activation_path: "{{ report_dir }}/activation_primary_v09.json"
-    final_path: "{{ report_dir }}/postcheck_final_v10.json"
+    final_path: >-
+      {{ report_dir }}/{{ ('postcheck_final_recovery_v10-job-' ~ (awx_job_id | default('') | string) ~ '.json')
+      if (jt10_recovery_mode | bool) else 'postcheck_final_v10.json' }}
   tasks:
     - name: Verrouiller le perimetre SW-2 et le workflow
       ansible.builtin.assert:
         that:
           - workflow_id is match('^[0-9]+$')
+          - >-
+            ((jt10_recovery_mode | bool)
+             and (awx_workflow_job_id | default('', true) | string | length == 0)
+             and ((awx_job_id | default('', true) | string) is match('^[0-9]+$'))
+             and (awx_job_id | int > workflow_id | int))
+            or
+            ((not (jt10_recovery_mode | bool))
+             and (workflow_id == (awx_workflow_job_id | default('', true) | string)))
+          - ansible_host is defined
           - ansible_play_hosts_all | length == 1
           - inventory_hostname == 'CSE-LAB-B01-ARU-SW-2'
           - ansible_limit is defined
@@ -30,6 +47,13 @@
           - inventory_hostname in aruba_firmware_devices
           - device_vendor | default('') | lower == 'aruba'
           - aruba_firmware_target.version == target_version
+
+    - name: Afficher le mode de verification
+      ansible.builtin.debug:
+        msg:
+          - "Workflow de reference : {{ workflow_id }}"
+          - "Reprise autonome : {{ jt10_recovery_mode | bool }}"
+          - "Aucun transfert, aucune ecriture flash, aucun redemarrage."
 
     - name: Exiger le NFS
       ansible.builtin.command: mountpoint -q /awx-storage
@@ -77,42 +101,117 @@
           - activation.default_boot_verified | default('') == 'Primary'
         fail_msg: "Aucune tentative JT09 admissible : postcheck refuse."
 
-    - name: Lire les preuves JT09B et JT09C
+    - name: Lire la preuve JT09B
       ansible.builtin.slurp:
-        src: "{{ report_dir }}/{{ item }}"
-      loop:
-        - reconciliation_primary_v09b.json
-        - wait_ssh_primary_v09c.json
-      register: recovery_raw
+        src: "{{ report_dir }}/reconciliation_primary_v09b.json"
+      register: recovery_b_raw
       delegate_to: localhost
       vars:
         ansible_connection: local
       no_log: true
-    - name: Decoder les preuves de recuperation
+
+    - name: Decoder JT09B
       ansible.builtin.set_fact:
-        recovery_b: "{{ recovery_raw.results[0].content | b64decode | from_json }}"
-        recovery_c: "{{ recovery_raw.results[1].content | b64decode | from_json }}"
-    - name: Verifier provenance des deux preuves
+        recovery_b: "{{ recovery_b_raw.content | b64decode | from_json }}"
+      no_log: true
+
+    - name: Exiger la provenance et la reconciliation JT09B
       ansible.builtin.assert:
         that:
-          - item.schema_version | default(0) | int == 1
-          - item.workflow_id | default('') | string == workflow_id
-          - item.hostname | default('') == inventory_hostname
-          - (item.selected_hosts | default([]) | sort) == (ansible_play_hosts_all | sort)
-          - item.source_activation_status | default('') == activation.status
-      loop: "{{ [recovery_b, recovery_c] }}"
-    - name: Exiger reconciliation et accessibilite SSH
-      ansible.builtin.assert:
-        that:
+          - recovery_b.schema_version | default(0) | int == 1
+          - recovery_b.workflow_id | default('') | string == workflow_id
+          - recovery_b.hostname | default('') == inventory_hostname
+          - (recovery_b.selected_hosts | default([]) | sort) == (ansible_play_hosts_all | sort)
+          - recovery_b.source_activation_status | default('') == activation.status
           - recovery_b.stage == 'jt09b_primary_reconciliation'
           - recovery_b.status == 'observation_authorized'
           - recovery_b.target_version == target_version
           - recovery_b.default_boot_verified == 'Primary'
           - recovery_b.ssh_observation_authorized | default(false) | bool
-          - recovery_c.stage == 'jt09c_wait_ssh_primary'
-          - recovery_c.status == 'ssh_port_reachable'
-          - recovery_c.ssh_port_reachable | default(false) | bool
-          - recovery_c.requires_jt10_verification | default(false) | bool
+          - not (recovery_b.reboot_confirmed | default(true) | bool)
+          - not (recovery_b.switch_modified_by_jt09b | default(true) | bool)
+          - activation.manual_reconciliation_required | default(false) | bool
+          - not (activation.reboot_confirmed | default(true) | bool)
+
+    - name: En fonctionnement normal exiger le rapport JT09C du meme workflow
+      when: not (jt10_recovery_mode | bool)
+      block:
+        - name: Lire JT09C
+          ansible.builtin.slurp:
+            src: "{{ report_dir }}/wait_ssh_primary_v09c.json"
+          register: recovery_c_raw
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+          no_log: true
+
+        - name: Decoder JT09C
+          ansible.builtin.set_fact:
+            recovery_c: "{{ recovery_c_raw.content | b64decode | from_json }}"
+          no_log: true
+
+        - name: Exiger la preuve de retour TCP du workflow courant
+          ansible.builtin.assert:
+            that:
+              - recovery_c.schema_version | default(0) | int == 1
+              - recovery_c.workflow_id | default('') | string == workflow_id
+              - recovery_c.hostname | default('') == inventory_hostname
+              - (recovery_c.selected_hosts | default([]) | sort) == (ansible_play_hosts_all | sort)
+              - recovery_c.source_activation_status | default('') == activation.status
+              - recovery_c.stage == 'jt09c_wait_ssh_primary'
+              - recovery_c.status == 'ssh_port_reachable'
+              - recovery_c.ssh_port_reachable | default(false) | bool
+              - recovery_c.requires_jt10_verification | default(false) | bool
+
+    - name: En reprise verifier le transfert Primary deja realise et attendre SSH
+      when: jt10_recovery_mode | bool
+      block:
+        - name: Lire le rapport JT08 historique
+          ansible.builtin.slurp:
+            src: "{{ report_dir }}/primary_upgrade_v08.json"
+          register: jt10_jt08_raw
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+          no_log: true
+
+        - name: Decoder JT08
+          ansible.builtin.set_fact:
+            jt10_jt08: "{{ jt10_jt08_raw.content | b64decode | from_json }}"
+          no_log: true
+
+        - name: Exiger les deux images cibles verifiees avant la tentative JT09
+          ansible.builtin.assert:
+            that:
+              - jt10_jt08.stage | default('') == 'jt08_primary_upgrade'
+              - jt10_jt08.status | default('') == 'primary_image_verified'
+              - jt10_jt08.workflow_id | default('') | string == workflow_id
+              - jt10_jt08.hostname | default('') == inventory_hostname
+              - (jt10_jt08.selected_hosts | default([]) | sort) == (ansible_play_hosts_all | sort)
+              - jt10_jt08.target_version | default('') == target_version
+              - jt10_jt08.primary | default('') == target_version
+              - jt10_jt08.secondary | default('') == target_version
+              - jt10_jt08.running | default('') == target_version
+              - jt10_jt08.active_image | default('') == 'Secondary'
+              - jt10_jt08.default_image | default('') == 'Secondary'
+              - jt10_jt08.primary_version_verified | default(false) | bool
+              - not (jt10_jt08.reboot_requested | default(true) | bool)
+            fail_msg: "Aucune preuve historique conforme du transfert Primary. Reprise interdite."
+
+        - name: Effectuer le controle TCP SSH qui manquait apres JT09B
+          ansible.builtin.wait_for:
+            host: "{{ hostvars[inventory_hostname].ansible_host }}"
+            port: "{{ hostvars[inventory_hostname].ansible_port | default(22) | int }}"
+            state: started
+            connect_timeout: 5
+            delay: 0
+            sleep: 10
+            timeout: 900
+            search_regex: 'SSH-[0-9]+\.[0-9]+'
+          delegate_to: localhost
+          vars:
+            ansible_connection: local
+
     - name: Lire show version
       ansible.netcommon.cli_command:
         command: show version
@@ -168,12 +267,21 @@
         dest: "{{ final_path }}"
         mode: '0600'
         content: |
-          {{ {'stage':'jt10_final_postcheck','status':'passed','workflow_id':workflow_id,'hostname':inventory_hostname,'selected_hosts':ansible_play_hosts_all | sort,'primary':primary_live[0],'secondary':secondary_live[0],'running':running_live[0],'active_image':active_live[0],'default_image':default_live[0],'transition_to_primary_observed':true,'reboot_independently_verified':false,'device_modified_by_jt10':false} | to_nice_json }}
+          {{ {'stage':'jt10_final_postcheck','status':'passed','workflow_id':workflow_id,'hostname':inventory_hostname,'selected_hosts':ansible_play_hosts_all | sort,'primary':primary_live[0],'secondary':secondary_live[0],'running':running_live[0],'active_image':active_live[0],'default_image':default_live[0],'transition_to_primary_observed':true,'reboot_independently_verified':false,'device_modified_by_jt10':false,'primary_size':primary_size_live[0] | int,'secondary_size':secondary_size_live[0] | int,'recovered_in_standalone_job':jt10_recovery_mode | bool,'verification_job_id':awx_job_id | default('') | string,'source_workflow_id':workflow_id,'tcp_verified_by_jt10':jt10_recovery_mode | bool} | to_nice_json }}
       delegate_to: localhost
       vars:
         ansible_connection: local
 
     - name: Afficher le bilan
       ansible.builtin.debug:
-        msg: "JT10 OK : Primary active, deux images cible. Reboot non independamment prouve."
+        msg:
+          - "JT10 OK : verification finale reussie"
+          - "Workflow source : {{ workflow_id }}"
+          - "Primary : {{ primary_live[0] }} ({{ primary_size_live[0] }} octets)"
+          - "Secondary : {{ secondary_live[0] }} ({{ secondary_size_live[0] }} octets)"
+          - "Version active : {{ running_live[0] }}"
+          - "Boot actif : {{ active_live[0] }}"
+          - "Boot par defaut : {{ default_live[0] }}"
+          - "Rapport : {{ final_path }}"
+          - "Aucune modification du switch par JT10 ; reboot non independamment prouve."
 
