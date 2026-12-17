@@ -1,160 +1,122 @@
 #!/usr/bin/env python3
-"""Aruba AOS-S AWX postcheck V2. Read-only: consumes the existing JSON schema."""
+"""Read JT10 final JSON and write a one-page PDF. No network or switch actions."""
 import argparse
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 from xml.sax.saxutils import escape
+
 from reportlab.lib import colors
-from reportlab.lib.enums import TA_CENTER
 from reportlab.lib.pagesizes import A4
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.styles import ParagraphStyle
 from reportlab.lib.units import mm
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak, KeepTogether
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
-NAVY = colors.HexColor('#17324D')
-ORANGE = colors.HexColor('#E87524')
-PALE = colors.HexColor('#F0F4F8')
-GREY = colors.HexColor('#526272')
-LINE = colors.HexColor('#DCE3EA')
+NAVY=colors.HexColor("#17324D")
+ORANGE=colors.HexColor("#E87524")
+GREEN=colors.HexColor("#196243")
+PALE=colors.HexColor("#EDF6F0")
+GREY=colors.HexColor("#536474")
+LINE=colors.HexColor("#DEE5EB")
+BG=colors.HexColor("#F3F6F9")
 
+def validate(d):
+    if d.get("stage")!="jt10_final_postcheck" or d.get("status")!="passed":
+        raise ValueError("Le rapport JT10 ne contient pas une validation finale réussie.")
+    for key in ("hostname","workflow_id","verification_job_id","primary","secondary","running",
+                "active_image","default_image","primary_size","secondary_size"):
+        if key not in d or d[key] in ("",None):
+            raise ValueError(f"Champ JT10 manquant : {key}")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+",str(d["hostname"])):
+        raise ValueError("Nom d'équipement non conforme")
+    if not re.fullmatch(r"\d+",str(d["workflow_id"])) or not re.fullmatch(r"\d+",str(d["verification_job_id"])):
+        raise ValueError("Identifiant AWX non conforme")
+    if d.get("selected_hosts") != [d["hostname"]]:
+        raise ValueError("Périmètre du rapport non conforme")
+    if not (d["primary"]==d["secondary"]==d["running"] and d["active_image"]==d["default_image"]=="Primary"):
+        raise ValueError("État final non conforme")
+    if int(d["primary_size"])<=0 or int(d["primary_size"])!=int(d["secondary_size"]):
+        raise ValueError("Taille des images incohérente")
+    if d.get("transition_to_primary_observed") is not True or d.get("device_modified_by_jt10") is not False:
+        raise ValueError("Contrat de validation JT10 non conforme")
 
-def clean(text, command):
-    """Clean command echo in PDF only; never alter the archived original."""
-    value = (text or '').replace('\r', '')
-    return re.sub(r'^\s*' + re.escape(command) + r'(?=\S)', '', value, count=1, flags=re.I).lstrip('\n')
+def generate(src,dst,source_note=None):
+    raw=Path(src).read_text(encoding="utf-8")
+    d=json.loads(raw); validate(d)
+    source_note=source_note or "Source : rapport JSON final archivé par JT10 sur le stockage NFS."
+    mode="Reprise autonome en lecture seule" if d.get("recovered_in_standalone_job") is True else "Exécution au sein du workflow"
+    styles={
+      "eyebrow":ParagraphStyle("eyebrow",fontName="Helvetica-Bold",fontSize=9,leading=12,textColor=GREY,spaceAfter=5),
+      "title":ParagraphStyle("title",fontName="Helvetica-Bold",fontSize=22,leading=26,textColor=NAVY,spaceAfter=5),
+      "subtitle":ParagraphStyle("subtitle",fontName="Helvetica",fontSize=11,leading=15,textColor=GREY,spaceAfter=13),
+      "section":ParagraphStyle("section",fontName="Helvetica-Bold",fontSize=12,leading=16,textColor=NAVY,spaceBefore=13,spaceAfter=7),
+      "body":ParagraphStyle("body",fontName="Helvetica",fontSize=10,leading=14,textColor=NAVY,spaceAfter=5),
+      "small":ParagraphStyle("small",fontName="Helvetica",fontSize=8.5,leading=12,textColor=GREY,spaceAfter=4),
+      "cell":ParagraphStyle("cell",fontName="Helvetica",fontSize=9.5,leading=13,textColor=NAVY),
+      "head":ParagraphStyle("head",fontName="Helvetica-Bold",fontSize=9,leading=12,textColor=colors.white),
+      "status":ParagraphStyle("status",fontName="Helvetica-Bold",fontSize=12,leading=16,textColor=GREEN),
+    }
+    def p(value,style="body"): return Paragraph(escape(str(value)),styles[style])
+    story=[p("ORANGE LAB RUN / IEC  |  AUTOMATISATION AWX","eyebrow"),
+           p("Postcheck firmware final","title"),p(d["hostname"],"subtitle")]
+    banner=Table([[p("ÉTAT FINAL VALIDÉ","status"),p(d["running"],"status")]],colWidths=[115*mm,59*mm])
+    banner.setStyle(TableStyle([("BACKGROUND",(0,0),(-1,-1),PALE),("BOX",(0,0),(-1,-1),.6,colors.HexColor("#BBD8C7")),("VALIGN",(0,0),(-1,-1),"MIDDLE"),("LEFTPADDING",(0,0),(-1,-1),10),("TOPPADDING",(0,0),(-1,-1),10),("BOTTOMPADDING",(0,0),(-1,-1),10)]))
+    story.append(banner)
+    def table(rows,widths,header=False):
+        cells=[[p(c,"head" if header and i==0 else "cell") for c in r] for i,r in enumerate(rows)]
+        t=Table(cells,colWidths=[w*mm for w in widths],hAlign="LEFT",repeatRows=1 if header else 0)
+        rules=[("VALIGN",(0,0),(-1,-1),"TOP"),("LEFTPADDING",(0,0),(-1,-1),8),
+               ("RIGHTPADDING",(0,0),(-1,-1),8),("TOPPADDING",(0,0),(-1,-1),6),
+               ("BOTTOMPADDING",(0,0),(-1,-1),6),("LINEBELOW",(0,0),(-1,-1),.4,LINE)]
+        if header:rules += [("BACKGROUND",(0,0),(-1,0),NAVY),("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,BG])]
+        else:rules += [("BACKGROUND",(0,0),(0,-1),BG)]
+        t.setStyle(TableStyle(rules)); story.append(t)
+    story.append(p("Traçabilité de l'exécution","section"))
+    table([["Workflow de référence",d["workflow_id"]],["Job de vérification",d["verification_job_id"]],["Mode",mode]],[54,120])
+    story.append(p("Contrôles techniques","section"))
+    size=lambda n:f"{int(n):,}".replace(","," ")+" octets"
+    table([["Paramètre","Valeur observée","Résultat"],
+           ["Firmware Primary",d["primary"],"Conforme"],
+           ["Firmware Secondary",d["secondary"],"Conforme"],
+           ["Taille Primary",size(d["primary_size"]),"Conforme"],
+           ["Taille Secondary",size(d["secondary_size"]),"Conforme"],
+           ["Version active",d["running"],"Conforme"],
+           ["Image active",d["active_image"],"Conforme"],
+           ["Image de boot par défaut",d["default_image"],"Conforme"],
+           ["Accès SSH / show version / show flash","Opérationnel","Validé"]],[67,74,33],True)
+    story.append(p("Conclusion et limites","section"))
+    story.append(p("Les deux images contiennent la version cible et le switch fonctionne sur Primary. Le postcheck a été réalisé en lecture seule ; aucune écriture flash ni commande de redémarrage n'a été exécutée par JT10."))
+    story.append(p("L'état final est confirmé par SSH. Le nombre de redémarrages et l'empreinte binaire des images en flash n'ont pas été vérifiés indépendamment. Ce rapport ne constitue pas un contrôle exhaustif de santé du réseau.","small"))
+    if d.get("recovered_in_standalone_job") is True:
+        story.append(p("Le postcheck final a été terminé en reprise autonome. Le statut global du workflow d'origine n'est pas assimilé à un succès intégral.","small"))
+    story.append(Spacer(1,5))
+    story.append(p(source_note,"small"))
+    dst=Path(dst)
+    # Same-directory temporary file, private permissions and atomic publication.
+    fd,tmp=tempfile.mkstemp(prefix=".jt10-",suffix=".pdf",dir=dst.parent)
+    os.close(fd)
+    try:
+        doc=SimpleDocTemplate(tmp,pagesize=A4,leftMargin=18*mm,rightMargin=18*mm,topMargin=17*mm,bottomMargin=20*mm,
+              title=f"Postcheck final Aruba - {d['hostname']}",author="AWX - IEC")
+        def decorate(canvas,doc):
+            canvas.saveState()
+            canvas.setFillColor(ORANGE); canvas.rect(18*mm,285*mm,24*mm,2*mm,fill=1,stroke=0)
+            canvas.setStrokeColor(LINE);canvas.line(18*mm,15*mm,192*mm,15*mm)
+            canvas.setFont("Helvetica",8);canvas.setFillColor(GREY)
+            canvas.drawString(18*mm,10*mm,"IEC  |  Rapport de validation firmware")
+            canvas.drawRightString(192*mm,10*mm,f"Page {doc.page}")
+            canvas.restoreState()
+        doc.build(story,onFirstPage=decorate,onLaterPages=decorate)
+        os.chmod(tmp,0o600);os.replace(tmp,dst)
+    finally:
+        if os.path.exists(tmp):os.unlink(tmp)
 
-
-def match(text, pattern):
-    found = re.search(pattern, text, flags=re.I | re.M)
-    return found.group(1).strip() if found else 'Non déterminé'
-
-
-def make_report(src, dst):
-    data = json.loads(Path(src).read_text(encoding='utf-8'))
-    required = data.get('required_commands', [])
-    optional = data.get('optional_commands', [])
-    commands = required + optional
-    outputs = data.get('results', [])
-    if len(commands) != len(outputs):
-        raise ValueError('Nombre de commandes et de sorties incohérent')
-    by_command = dict(zip(commands, [str(v or '') for v in outputs]))
-    version = by_command.get('show version', '')
-    flash = by_command.get('show flash', '')
-    system = by_command.get('show system', '')
-    fans = by_command.get('show system fans', '')
-    cpu = by_command.get('show cpu', '')
-    vsf = by_command.get('show vsf topology', '')
-    power = by_command.get('show system power-supply', '')
-    spanning = by_command.get('show spanning-tree', '')
-    boot = match(version, r'^Boot Image:\s*(\S+)')
-    primary = match(flash, r'^Primary Image\s*:\s*\d+\s+\S+\s+(\S+)')
-    secondary = match(flash, r'^Secondary Image\s*:\s*\d+\s+\S+\s+(\S+)')
-    active = primary if boot.lower() == 'primary' else secondary if boot.lower() == 'secondary' else match(system, r'^\s*Software revision\s*:\s*(\S+)')
-    rom = match(version, r'^Boot ROM Version:\s*(\S+)')
-    statuses = []
-    for command, raw in zip(commands, outputs):
-        value = str(raw or '')
-        valid = bool(value.strip()) and not re.search(r'Invalid input|Invalid command|Unknown command', value, re.I)
-        statuses.append((command, 'COLLECTÉE' if valid else 'À VÉRIFIER'))
-    essential_ok = all(status == 'COLLECTÉE' for _, status in statuses[:len(required)])
-
-    styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(name='BrandV2', fontName='Helvetica-Bold', fontSize=17, leading=21, textColor=NAVY, spaceAfter=7))
-    styles.add(ParagraphStyle(name='SubV2', fontName='Helvetica', fontSize=10, leading=15, textColor=GREY, spaceAfter=12))
-    styles.add(ParagraphStyle(name='SectionV2', fontName='Helvetica-Bold', fontSize=12, leading=16, textColor=NAVY, spaceBefore=9, spaceAfter=8))
-    styles.add(ParagraphStyle(name='BodyV2', fontName='Helvetica', fontSize=9, leading=13, spaceAfter=7))
-    styles.add(ParagraphStyle(name='TinyV2', fontName='Helvetica', fontSize=8, leading=11))
-    styles.add(ParagraphStyle(name='HeadCellV2', fontName='Helvetica-Bold', fontSize=8, leading=11, textColor=colors.white))
-    doc = SimpleDocTemplate(str(dst), pagesize=A4, rightMargin=18*mm, leftMargin=18*mm, topMargin=19*mm, bottomMargin=19*mm)
-    story = []
-
-    def p(value, style='TinyV2'):
-        return Paragraph(escape(str(value)), styles[style])
-
-    def heading(title):
-        story.append(Paragraph(escape(title), styles['SectionV2']))
-
-    def table(rows, widths=None, header=False):
-        converted = [[p(cell, 'HeadCellV2' if header and idx == 0 else 'TinyV2') for cell in row] for idx, row in enumerate(rows)]
-        t = Table(converted, colWidths=widths, repeatRows=1 if header else 0, hAlign='LEFT')
-        commands_style = [('VALIGN', (0,0), (-1,-1), 'TOP'), ('LEFTPADDING',(0,0),(-1,-1),8), ('RIGHTPADDING',(0,0),(-1,-1),8), ('TOPPADDING',(0,0),(-1,-1),6), ('BOTTOMPADDING',(0,0),(-1,-1),6), ('LINEBELOW',(0,0),(-1,-1),0.35,LINE)]
-        if header:
-            commands_style.append(('BACKGROUND',(0,0),(-1,0),NAVY))
-            commands_style.append(('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,PALE]))
-        else:
-            commands_style.append(('BACKGROUND',(0,0),(0,-1),PALE))
-        t.setStyle(TableStyle(commands_style))
-        story.append(t)
-
-    story += [Paragraph('ORANGE LAB RUN - IEC', styles['BrandV2']), Paragraph('Précheck firmware Aruba AOS-S | Rapport technique V2', styles['SubV2'])]
-    heading('01 — Synthèse exécutive')
-    table([
-        ['Équipement', data.get('hostname','Non déterminé')],
-        ['Adresse IP', data.get('ip','Non déterminé')],
-        ['Job AWX', data.get('awx_job','Non déterminé')],
-        ['Collecte', f'{sum(s == "COLLECTÉE" for _,s in statuses)}/{len(statuses)} commandes collectées'],
-        ['Commandes essentielles', f'{len(required)} — {"collecte validée" if essential_ok else "à vérifier"}'],
-        ['Contrôle VSF', 'Non effectué automatiquement'],
-    ], [56*mm, 118*mm])
-    heading('Images firmware et démarrage')
-    table([['Paramètre', 'Valeur'], ['Image de démarrage', boot], ['Version active déduite', active], ['Image primaire', primary], ['Image secondaire', secondary], ['Boot ROM', rom]], [72*mm, 102*mm], True)
-    story.append(Spacer(1, 12))
-    story.append(Paragraph('Résultat : collecte des informations uniquement. Ce rapport ne valide ni la santé VSF, ni la compatibilité d’un firmware cible, ni l’autorisation de mise à jour.', styles['BodyV2']))
-
-    story.append(PageBreak())
-    heading('02 — État technique observé')
-    fan_states = re.findall(r'^\s*Sys-\d+\s*\|\s*([^|\n]+)', fans, re.M)
-    fan_value = ', '.join(x.strip() for x in fan_states) if fan_states else 'Non déterminé'
-    cpu_value = match(cpu, r'^\s*1 min ave:\s*(.+)$')
-    if cpu_value == 'Non déterminé':
-        cpu_value = match(system, r'^\s*CPU Util \(%\)\s*:\s*(.+)$')
-    power_value = 'Sortie collectée (consulter la transcription)' if power.strip() else 'Non déterminé'
-    vsf_value = 'Topologie collectée (validation non effectuée)' if vsf.strip() else 'Non déterminé'
-    stp_value = match(spanning, r'^\s*STP Enabled\s*:\s*(.+)$')
-    table([['Élément', 'Observation'], ['Version logicielle', match(system, r'^\s*Software revision\s*:\s*(.+)$')], ['Uptime', match(system, r'^\s*Up Time\s*:\s*(.+)$')], ['CPU', cpu_value], ['Ventilateurs', fan_value], ['Alimentation', power_value], ['VSF', vsf_value], ['Spanning Tree activé', stp_value]], [58*mm,116*mm], True)
-    heading('Autres domaines collectés')
-    for label, cmd in [('Interfaces', 'show interfaces brief'), ('VLAN', 'show vlan'), ('Protection des boucles', 'show loop-protect'), ('Historique de démarrage', 'show boot-history')]:
-        state = next((s for c,s in statuses if c == cmd), 'NON DEMANDÉE')
-        story.append(Paragraph(f'<b>{escape(label)} :</b> {escape(state)} — détails disponibles dans la session CLI complète.', styles['BodyV2']))
-    story.append(Paragraph('Les états présentés sont des observations issues des commandes. Aucune validation de conformité matérielle ou réseau n’est réalisée automatiquement.', styles['BodyV2']))
-
-    story.append(PageBreak())
-    heading('03 — Matrice de collecte des commandes')
-    matrix = [['N°', 'Commande', 'Catégorie', 'Statut']]
-    for i, (command, state) in enumerate(statuses, 1):
-        matrix.append([f'{i:02}', command, 'Essentielle' if i <= len(required) else 'Complémentaire', state])
-    table(matrix, [13*mm, 78*mm, 43*mm, 40*mm], True)
-    story.append(Spacer(1, 12))
-    story.append(Paragraph('Statut « COLLECTÉE » : une sortie non vide a été obtenue sans message d’erreur CLI reconnu. Ce statut ne constitue pas une validation de conformité.', styles['BodyV2']))
-
-    story.append(PageBreak())
-    heading('04 — Conclusion et points de vigilance')
-    table([['Contrôle', 'Conclusion'], ['Collecte des commandes essentielles', 'Réussie' if essential_ok else 'À vérifier'], ['Collecte complémentaire', f'{sum(s == "COLLECTÉE" for _,s in statuses[len(required):])}/{len(optional)} collectées'], ['Contrôle automatique VSF', 'Non effectué'], ['Firmware cible et compatibilité', 'Non évalués'], ['Autorisation de mise à jour', 'Non délivrée']], [78*mm, 96*mm], True)
-    heading('Points à vérifier avant une intervention')
-    for item in ['Évaluer manuellement la topologie et la santé VSF.', 'Confirmer le firmware cible, la compatibilité matérielle et les notes de version.', 'Préparer une sauvegarde de configuration et un plan de retour arrière.', 'Planifier une fenêtre de maintenance et les validations après redémarrage.']:
-        story.append(Paragraph('• ' + escape(item), styles['BodyV2']))
-    heading('Traçabilité NFS')
-    story.append(Paragraph('Répertoire du Job : reports/aruba/' + escape(str(data.get('hostname',''))) + '/job-' + escape(str(data.get('awx_job',''))) + '/', styles['BodyV2']))
-    table([['Fichier', 'Contenu'], ['postcheck_cli_session.txt', 'Transcription CLI intégrale (source de référence)'], ['postcheck_results.json', 'Sorties structurées des commandes'], ['postcheck_report.txt', 'Résumé de collecte'], ['postcheck_report.pdf', 'Rapport de synthèse V2']], [73*mm,101*mm], True)
-    story.append(Spacer(1, 12))
-    story.append(Paragraph('Aucune modification de configuration ou de firmware n’est exécutée par le postcheck.', styles['BodyV2']))
-
-    def footer(canvas, pdf):
-        canvas.saveState()
-        canvas.setStrokeColor(LINE)
-        canvas.line(18*mm, 16*mm, 192*mm, 16*mm)
-        canvas.setFont('Helvetica', 8)
-        canvas.setFillColor(GREY)
-        canvas.drawString(18*mm, 11*mm, 'ORANGE LAB RUN - IEC | AWX | Précheck Aruba V2')
-        canvas.drawRightString(192*mm, 11*mm, f'Page {pdf.page}')
-        canvas.restoreState()
-    doc.build(story, onFirstPage=footer, onLaterPages=footer)
-
-
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--input', required=True)
-    parser.add_argument('--output', required=True)
-    args = parser.parse_args()
-    make_report(args.input, args.output)
+if __name__=="__main__":
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--input",required=True)
+    parser.add_argument("--output",required=True)
+    parser.add_argument("--source-note",default=None)
+    a=parser.parse_args()
+    generate(a.input,a.output,a.source_note)
