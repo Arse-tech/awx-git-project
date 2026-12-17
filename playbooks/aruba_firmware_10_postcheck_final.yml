@@ -1,12 +1,12 @@
 
 ---
-# JT10 V10.1 - Controle final Primary, lecture seule.
+# JT10 V10.2 - Controle final Primary, lecture seule.
 # Necessite une preuve de tentative JT09 et l'observation effective du boot Primary.
 # Mode reprise exceptionnel : job JT10 autonome, en lecture seule, avec
 # jt10_resume_final_workflow_id explicite. Reutilise les preuves JT08/JT09/JT09B,
 # effectue une nouvelle attente TCP SSH et archive un rapport de reprise distinct.
 # En mode normal, JT09C du meme workflow reste obligatoire.
-- name: JT10 V10.1 - Postcheck final des images Primary et Secondary
+- name: JT10 V10.2 - Postcheck final des images Primary et Secondary
   hosts: all
   gather_facts: false
   serial: 1
@@ -272,6 +272,28 @@
       vars:
         ansible_connection: local
 
+    - name: Generer le rapport PDF final depuis le JSON valide
+      ansible.builtin.command:
+        argv:
+          - python3
+          - "{{ playbook_dir }}/../scripts/generate_aruba_final_postcheck_pdf.py"
+          - --input
+          - "{{ final_path }}"
+          - --output
+          - "{{ (final_path | regex_replace('[.]json$', '')) ~ '.pdf' }}"
+      delegate_to: localhost
+      vars:
+        ansible_connection: local
+      changed_when: true
+
+    - name: Proteger le rapport PDF sur NFS
+      ansible.builtin.file:
+        path: "{{ (final_path | regex_replace('[.]json$', '')) ~ '.pdf' }}"
+        mode: '0600'
+      delegate_to: localhost
+      vars:
+        ansible_connection: local
+
     - name: Afficher le bilan
       ansible.builtin.debug:
         msg:
@@ -282,6 +304,7 @@
           - "Version active : {{ running_live[0] }}"
           - "Boot actif : {{ active_live[0] }}"
           - "Boot par defaut : {{ default_live[0] }}"
-          - "Rapport : {{ final_path }}"
+          - "Rapport JSON : {{ final_path }}"
+          - "Rapport PDF : {{ (final_path | regex_replace('[.]json$', '')) ~ '.pdf' }}"
           - "Aucune modification du switch par JT10 ; reboot non independamment prouve."
 
