@@ -1,5 +1,5 @@
 ---
-# JT01 v2.3 - precheck multi-switch, snapshot partage, connexion SSH initiale
+# JT01 v2.4 - precheck multi-switch, snapshot partage, connexion SSH initiale
 # Aucun changement sur les switches. Selection unique par Limit du workflow.
 - name: ORANGE LAB RUN - Precheck firmware Aruba AOS-S avec archivage NFS
   hosts: all
@@ -185,6 +185,52 @@
       ansible.builtin.file:
         path: "{{ archive_dir }}/precheck_report.pdf"
         mode: '0600'
+      delegate_to: localhost
+      vars:
+        ansible_connection: local
+
+    - name: Publier automatiquement le PDF pour SCP
+      block:
+        - name: Verifier le repertoire prive de telechargement
+          ansible.builtin.stat:
+            path: /awx-storage/rapports_pdf_aruba
+            follow: false
+            get_checksum: false
+            get_attributes: false
+            get_mime: false
+          register: aruba_pdf_export_stat
+
+        - name: Exiger un repertoire dedie non root et prive
+          ansible.builtin.assert:
+            that:
+              - aruba_pdf_export_stat.stat.isdir | default(false) | bool
+              - not (aruba_pdf_export_stat.stat.islnk | default(false) | bool)
+              - aruba_pdf_export_stat.stat.mode | default('') == '0700'
+              - aruba_pdf_export_stat.stat.uid | default(0) | int > 0
+              - inventory_hostname is match('^[A-Za-z0-9_.-]+$')
+              - (workflow_id | string) is match('^[0-9]+$')
+              - (awx_job_id | default('') | string) is match('^[0-9]+$')
+
+        - name: Copier uniquement le PDF vers le repertoire SCP
+          ansible.builtin.copy:
+            src: "{{ archive_dir }}/precheck_report.pdf"
+            dest: "/awx-storage/rapports_pdf_aruba/{{ inventory_hostname }}_workflow-{{ workflow_id }}_precheck_job-{{ awx_job_id }}.pdf"
+            owner: "{{ aruba_pdf_export_stat.stat.uid | string }}"
+            mode: '0600'
+            follow: false
+          no_log: true
+
+        - name: Afficher le chemin du PDF telechargeable
+          ansible.builtin.debug:
+            msg: "PDF SCP : /srv/awx-storage/rapports_pdf_aruba/{{ inventory_hostname }}_workflow-{{ workflow_id }}_precheck_job-{{ awx_job_id }}.pdf"
+
+      rescue:
+        - name: Signaler une publication SCP impossible sans masquer le rapport original
+          ansible.builtin.debug:
+            msg: >-
+              AVERTISSEMENT : publication SCP non realisee. Le PDF original reste archive
+              sur NFS dans le repertoire du workflow. Verifier le repertoire prive
+              /awx-storage/rapports_pdf_aruba et les droits NFS de l'execution.
       delegate_to: localhost
       vars:
         ansible_connection: local
